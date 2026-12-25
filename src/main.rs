@@ -132,6 +132,7 @@ struct App {
     rx: Receiver<Msg>,
     update: Option<updater::Release>,
     update_status: String,
+    update_installing: bool,
     target_changed_at: f64,
     screenshot_pending: Option<&'static str>, // "main" then "settings"
     screenshot_main: Option<Arc<egui::ColorImage>>,
@@ -189,7 +190,7 @@ impl App {
             startup_logged: false, screenshot_arm: false,
             mode: Mode::PerTrack, status: "Drop album tracks here, or add them below.".into(),
             busy: 0, progress: None, cpu_pct: 0.0, cpu_peak: 0.0, cpu_sum: 0.0, cpu_samples: 0, just_exported: false, soft_clip: false, export_dir, show_settings: false, tx, rx,
-            update: None, update_status: String::new(),
+            update: None, update_status: String::new(), update_installing: false,
             target_changed_at: -10.0, screenshot_pending: None, screenshot_main: None, screenshot_wait_frames: 0,
         };
         // CPU sampler thread: app-process %, ~3x/sec, off UI.
@@ -366,9 +367,16 @@ impl App {
                         diag::log(format!("update check: latest v{}, current v{}, force={force}",
                             rel.version, updater::VERSION));
                         if force || updater::update_available(&rel) {
+                            // Fleet standard (Homestead/Picket):
+                            // detected update/patch installs
+                            // itself, no click needed.
+                            diag::log(format!(
+                                "auto-update: v{} detected (force={force}), installing automatically",
+                                rel.version));
                             self.update_status = format!(
-                                "Version {} is available.", rel.version);
+                                "Updating to version {}…", rel.version);
                             self.update = Some(rel);
+                            self.install_update();
                         } else {
                             self.update_status = "You're up to date.".into();
                         }
@@ -391,12 +399,24 @@ impl App {
                     }
                 }
                 Msg::Screenshot(img) => self.on_screenshot(img, ctx),
-                Msg::Installed(r) => match r {
-                    Ok(true) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                    Ok(false) => self.update_status =
-                        "Downloaded. Drag the app into Applications to finish.".into(),
-                    Err(e) => { self.update_status = e.clone(); diag::log(e); }
-                },
+                Msg::Installed(r) => {
+                    self.update_installing = false;
+                    match r {
+                        Ok(true) => {
+                            diag::log("auto-update: verified, silent install launched, restarting");
+                            self.update_status = "Update downloaded — installing and restarting…".into();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Ok(false) => self.update_status =
+                            "Downloaded. Drag the app into Applications to finish.".into(),
+                        Err(e) => {
+                            // Failure reported, app stays open;
+                            // manual retry via banner/Reinstall.
+                            self.update_status = format!("Update failed: {e}");
+                            diag::log(format!("auto-update failed: {e}"));
+                        }
+                    }
+                }
             }
         }
         if self.busy > 0 { ctx.request_repaint_after(std::time::Duration::from_millis(100)); }
@@ -461,7 +481,11 @@ impl App {
     }
 
     fn install_update(&mut self) {
+        if self.update_installing { return; }
         if let Some(rel) = self.update.clone() {
+            self.update_installing = true;
+            diag::log(format!("auto-update: downloading {} ({} bytes)",
+                rel.asset_name, rel.asset_size));
             self.update_status = "Downloading update…".into();
             let tx = self.tx.clone();
             std::thread::spawn(move || {
@@ -960,9 +984,12 @@ impl eframe::App for App {
             if self.update.is_some() {
                 card(ui, |ui| {
                     ui.horizontal(|ui| {
+                        if self.update_installing { ui.spinner(); }
                         ui.colored_label(CYAN, &self.update_status);
-                        if ui.button("Update now").clicked() { self.install_update(); }
-                        if ui.button("Dismiss").clicked() { self.update = None; }
+                        if !self.update_installing {
+                            if ui.button("Update now").clicked() { self.install_update(); }
+                            if ui.button("Dismiss").clicked() { self.update = None; }
+                        }
                     });
                 });
                 ui.add_space(10.0);
@@ -1085,7 +1112,8 @@ impl eframe::App for App {
             // Tracks card fills remaining height (no dead space).
             let tracks_h = ui.available_height();
             card(ui, |ui| {
-                ui.set_min_height((tracks_h - 28.0).max(200.0));
+                ui.set_min_height((tracks_h - 28.0).max(80.0));
+                ui.set_max_height((tracks_h - 28.0).max(80.0));
                 ui.horizontal(|ui| {
                     if ui.button("Add tracks…").clicked() {
                         if let Some(files) = rfd::FileDialog::new()
@@ -1118,7 +1146,7 @@ impl eframe::App for App {
                 ui.add_space(8.0);
                 if self.tracks.is_empty() {
                     // Centered dashed drop zone
-                    let drop_h = ui.available_height().max(150.0);
+                    let drop_h = ui.available_height().max(60.0);
                     let (rect, _) = ui.allocate_exact_size(
                         egui::vec2(ui.available_width(), drop_h),
                         egui::Sense::hover());
@@ -1150,7 +1178,7 @@ impl eframe::App for App {
                         egui::FontId::proportional(11.5), MUTED);
                 } else {
                     let plans = self.plans();
-                    egui::ScrollArea::vertical().max_height(ui.available_height().max(150.0)).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(ui.available_height().max(60.0)).show(ui, |ui| {
                         egui::Grid::new("tracks").striped(true)
                             .min_col_width(72.0)
                             .spacing(egui::vec2(14.0, 6.0))
