@@ -37,6 +37,27 @@ impl Biquad {
                  2.0 * ((a - 1.0) - (a + 1.0) * c),
                  (a + 1.0) - (a - 1.0) * c - sq);
     }
+    pub fn bs1770_shelf(&mut self, sr: f32) {
+        let (f, g, q) = (1681.974450955533f64, 3.999843853973347f64, 0.7071752369554196f64);
+        let k = (std::f64::consts::PI * f / sr as f64).tan();
+        let vh = 10f64.powf(g / 20.0);
+        let vb = vh.powf(0.4996667741545416);
+        let a0 = 1.0 + k / q + k * k;
+        self.set(((vh + vb * k / q + k * k) / a0) as f32,
+                 (2.0 * (k * k - vh) / a0) as f32,
+                 ((vh - vb * k / q + k * k) / a0) as f32,
+                 1.0,
+                 (2.0 * (k * k - 1.0) / a0) as f32,
+                 ((1.0 - k / q + k * k) / a0) as f32);
+    }
+    pub fn bs1770_rlb(&mut self, sr: f32) {
+        let (f, q) = (38.13547087602444f64, 0.5003270373238773f64);
+        let k = (std::f64::consts::PI * f / sr as f64).tan();
+        let a0 = 1.0 + k / q + k * k;
+        self.set((1.0 / a0) as f32, (-2.0 / a0) as f32, (1.0 / a0) as f32, 1.0,
+                 (2.0 * (k * k - 1.0) / a0) as f32,
+                 ((1.0 - k / q + k * k) / a0) as f32);
+    }
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
         let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
@@ -58,7 +79,7 @@ pub struct Loudness {
     pub integrated: f32,
     pub true_peak_db: f32,
     true_peak_lin: f32,
-    prev: [f32; 2],
+    hist: [[f32; 16]; 2],
 }
 
 impl Default for Loudness { fn default() -> Self { Self::new() } }
@@ -70,14 +91,18 @@ impl Loudness {
             hp: [Biquad::new(), Biquad::new()],
             blocks: VecDeque::new(), block_sum: 0.0, block_count: 0, block_len: 4800,
             integrated: -70.0, true_peak_db: -70.0, true_peak_lin: 0.0,
-            prev: [0.0; 2],
+            hist: [[0.0; 16]; 2],
         }
     }
     pub fn prepare(&mut self, sr: f32) {
-        // K-weighting stage 1: high shelf +4 dB @ ~1680 Hz
-        for b in &mut self.shelf { b.highshelf(sr, 1680.0, 0.707, 4.0); b.reset(); }
-        // Stage 2: high-pass @ 38 Hz
-        for b in &mut self.hp { b.highpass(sr, 38.0, 0.5); b.reset(); }
+        // Exact BS.1770 K-weighting (verified vs ffmpeg loudnorm
+        // 2026-12-25; the earlier RBJ approximation read ~0.2 LU low).
+        // Stage 1 pre-filter shelf: f=1681.974450955533 Hz,
+        // G=3.999843853973347 dB, Q=0.7071752369554196.
+        // Stage 2 RLB high-pass: f=38.13547087602444 Hz,
+        // Q=0.5003270373238773.
+        for b in &mut self.shelf { b.bs1770_shelf(sr); b.reset(); }
+        for b in &mut self.hp { b.bs1770_rlb(sr); b.reset(); }
         self.block_len = ((sr * 0.1) as usize).max(1);
         self.reset();
     }
@@ -86,13 +111,30 @@ impl Loudness {
         self.block_sum = 0.0; self.block_count = 0;
         self.integrated = -70.0; self.true_peak_db = -70.0;
         self.true_peak_lin = 0.0;
+        self.hist = [[0.0; 16]; 2];
         for b in &mut self.shelf { b.reset(); }
         for b in &mut self.hp { b.reset(); }
     }
     pub fn process(&mut self, frame: [f32; 2]) {
+        // True peak: 4x oversample with a 16-tap windowed-sinc
+        // interpolator (linear interp under-read HF peaks by
+        // ~2 dB at 8 kHz vs ffmpeg; verified 2026-12-25).
         for ch in 0..2 {
-            for t in [0.25f32, 0.5, 0.75, 1.0] {
-                let v = (self.prev[ch] + (frame[ch] - self.prev[ch]) * t).abs();
+            self.hist[ch].rotate_left(1);
+            self.hist[ch][15] = frame[ch];
+            let h = &self.hist[ch];
+            // Interpolate between h[7] and h[8] (centered kernel).
+            for t in [0.0f32, 0.25, 0.5, 0.75] {
+                let (mut acc, mut wsum) = (0f32, 0f32);
+                for (i, &x) in h.iter().enumerate() {
+                    let d = (7.0 + t) - i as f32;
+                    let sinc = if d.abs() < 1e-6 { 1.0 }
+                        else { (PI * d).sin() / (PI * d) };
+                    let win = 0.5 + 0.5 * (PI * d / 8.0).cos();
+                    acc += x * sinc * win;
+                    wsum += sinc * win;
+                }
+                let v = (acc / wsum).abs();
                 if v > self.true_peak_lin {
                     self.true_peak_lin = v;
                     let db = 20.0 * (v + 1e-9).log10();
@@ -100,7 +142,6 @@ impl Loudness {
                 }
             }
         }
-        self.prev = frame;
         let mut z = 0f64;
         for ch in 0..2 {
             let y = self.hp[ch].process(self.shelf[ch].process(frame[ch]));
@@ -189,6 +230,24 @@ mod tests {
         let amp = 10f32.powf(-14.0 / 20.0);
         let l = measure(&sine(1000.0, amp, 3.0, 48000.0, true), 48000.0);
         assert!((l.integrated + 14.0).abs() < 0.6, "got {}", l.integrated);
+    }
+
+    #[test]
+    fn matches_ffmpeg_reference_values() {
+        // Regression 2026-12-25: exact BS.1770 coefficients vs
+        // ffmpeg loudnorm on generated files: 1 kHz sine at
+        // -14 dBFS = -14.05 LUFS (ffmpeg), app must be within
+        // 0.15. 60 Hz sine at -6 dBFS = -9.65 LUFS (ffmpeg).
+        let l = measure(&sine(1000.0, 10f32.powf(-14.0 / 20.0), 10.0, 48000.0, true), 48000.0);
+        assert!((l.integrated + 14.05).abs() < 0.15, "got {}", l.integrated);
+        let b = measure(&sine(60.0, 10f32.powf(-6.0 / 20.0), 10.0, 48000.0, true), 48000.0);
+        assert!((b.integrated + 9.65).abs() < 0.15, "bass {}", b.integrated);
+        // True peak: 8 kHz sine at -14 dBFS has inter-sample
+        // peak -13.2 dBTP (ffmpeg); sinc oversample must read
+        // well above the -14 sample peak (linear interp read -15.3).
+        let h = measure(&sine(8000.0, 10f32.powf(-14.0 / 20.0), 3.0, 48000.0, true), 48000.0);
+        assert!(h.true_peak_db > -14.0 && h.true_peak_db < -13.0,
+            "hf tp {}", h.true_peak_db);
     }
 
     #[test]

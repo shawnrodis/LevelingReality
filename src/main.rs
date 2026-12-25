@@ -13,18 +13,42 @@ use std::sync::Arc;
 const LUFS_DETENTS: [f32; 6] = [-19.0, -16.0, -15.0, -14.0, -11.0, -9.0];
 fn platform_label(t: f32) -> &'static str {
     match t.round() as i32 {
-        -19 => "-19 LUFS · Spotify Quiet",
-        -16 => "-16 LUFS · Apple Music",
-        -15 => "-15 LUFS · Deezer",
-        -14 => "-14 LUFS · Spotify / YouTube / Amazon / Tidal",
-        -11 => "-11 LUFS · Spotify Loud",
-        -9 => "-9 LUFS · CD / club",
+        -19 => "Spotify Quiet",
+        -16 => "Apple Music",
+        -15 => "Deezer",
+        -14 => "Spotify / YouTube / Amazon / Tidal",
+        -11 => "Spotify Loud",
+        -9 => "CD / club",
         _ => "",
     }
 }
+const MUTED: egui::Color32 = egui::Color32::from_rgb(0x8a, 0x99, 0xad);
+const CYAN: egui::Color32 = egui::Color32::from_rgb(0x2d, 0xc8, 0xdc);
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(egui::Color32::from_rgb(0x0c, 0x12, 0x1e))
+        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(0x1e, 0x2a, 0x3d)))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, add);
+}
+
+/// Aggregated knob-gesture diagnostics (one summary per drag,
+/// not per frame, so the log stays sane).
+#[derive(Default, Clone)]
+struct Gesture {
+    active: bool,
+    start_val: f32,
+    start_time: f64,
+    last_time: f64,
+    frames: u32,
+    sum_dy: f32,
+    max_frame_ms: f64,
+    scroll_accum: f32,
+}
 
 enum Msg {
-    Measured(Result<Track, String>),
+    Measured(Result<(Track, u128, u128), String>),
     Exported(Result<Vec<String>, String>),
     UpdateCheck(Result<Option<updater::Release>, String>, bool), // force offer
     Installed(Result<bool, String>),
@@ -35,6 +59,15 @@ struct App {
     tracks: Vec<Track>,
     target: f32,
     ceiling: f32,
+    // Raw (unsnapped) knob positions. BUG FIX 2026-12-25: the
+    // knob used to start each frame from the snapped/rounded
+    // value, so slow drags never accumulated and the knob felt
+    // dead until a fast flick. Raw values persist across frames.
+    target_raw: f32,
+    ceiling_raw: f32,
+    gestures: [Gesture; 2],
+    startup_logged: bool,
+    screenshot_arm: bool,
     mode: Mode,
     status: String,
     busy: usize,
@@ -71,8 +104,11 @@ impl App {
             .map(|s| PathBuf::from(s.trim()))
             .filter(|p| p.is_dir())
             .unwrap_or_else(diag::downloads_dir);
-        let mut app = Self {
+        let app = Self {
             tracks: Vec::new(), target: -14.0, ceiling: -1.0,
+            target_raw: -14.0, ceiling_raw: -1.0,
+            gestures: [Gesture::default(), Gesture::default()],
+            startup_logged: false, screenshot_arm: false,
             mode: Mode::PerTrack, status: "Drop album tracks here, or add them below.".into(),
             busy: 0, export_dir, show_settings: false, tx, rx,
             update: None, update_status: String::new(),
@@ -90,24 +126,40 @@ impl App {
     }
 
     fn add_paths(&mut self, paths: Vec<PathBuf>) {
+        let total = paths.len();
+        let mut accepted = 0usize;
         for p in paths {
             let ext = p.extension().and_then(|e| e.to_str())
                 .unwrap_or("").to_ascii_lowercase();
             if !matches!(ext.as_str(), "wav" | "wave" | "aif" | "aiff" | "flac" | "mp3" | "mp2" | "mp1" | "m4a" | "aac" | "mp4" | "ogg" | "oga" | "caf" | "mka" | "mkv") {
                 self.status = format!("Skipped {} (not a supported audio file)",
                     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+                diag::log(format!("rejected {}: unsupported extension .{ext}",
+                    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
                 continue;
             }
-            if self.tracks.iter().any(|t| t.path == p) { continue; }
+            if self.tracks.iter().any(|t| t.path == p) {
+                diag::log(format!("skipped duplicate {}",
+                    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+                continue;
+            }
+            accepted += 1;
             self.busy += 1;
             let tx = self.tx.clone();
             std::thread::spawn(move || {
-                let r = audio::measure(&p)
-                    .map_err(|e| format!("{}: {e}",
-                        p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let t0 = std::time::Instant::now();
+                let r = audio::decode(&p).map(|d| {
+                    let decode_ms = t0.elapsed().as_millis();
+                    let t1 = std::time::Instant::now();
+                    let track = audio::measure_decoded(&p, &d);
+                    (track, decode_ms, t1.elapsed().as_millis())
+                }).map_err(|e| format!("{name}: {e}"));
                 let _ = tx.send(Msg::Measured(r));
             });
         }
+        diag::log(format!("add_paths: {total} file(s) offered, {accepted} accepted"));
     }
 
     fn plans(&self) -> Vec<Plan> {
@@ -116,11 +168,29 @@ impl App {
 
     fn export(&mut self) {
         if self.tracks.is_empty() { return; }
+        if self.mode == Mode::Analyze {
+            // Analyze only: write the analysis report, no audio.
+            let tracks = self.tracks.clone();
+            let dir = self.export_dir.clone();
+            self.busy += 1;
+            self.status = "Saving analysis report…".into();
+            diag::log(format!("analyze report: {} track(s) -> {}",
+                tracks.len(), dir.display()));
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let r = write_analysis_report(&tracks, &dir)
+                    .map(|p| vec![format!("Analysis report: {}", p.display())]);
+                let _ = tx.send(Msg::Exported(r));
+            });
+            return;
+        }
         let plans = self.plans();
         let tracks = self.tracks.clone();
         let dir = self.export_dir.clone();
         let (target, ceiling, mode) = (self.target, self.ceiling, self.mode);
         self.busy += 1;
+        diag::log(format!("export start: {} track(s), target {:.0} LUFS ({}), ceiling {:.1} dBTP, mode {:?}, folder {}",
+            tracks.len(), target, platform_label(target), ceiling, mode, dir.display()));
         self.status = "Exporting leveled copies…".into();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -135,9 +205,14 @@ impl App {
                 Msg::Measured(r) => {
                     self.busy = self.busy.saturating_sub(1);
                     match r {
-                        Ok(t) => {
-                            diag::log(format!("measured {} {:.1} LUFS TP {:.1}",
-                                t.name, t.lufs, t.true_peak_db));
+                        Ok((t, decode_ms, measure_ms)) => {
+                            diag::log(format!(
+                                "measured {} fmt={} sr={} bits={} ch={} dur={:.1}s decode={}ms measure={}ms {:.2} LUFS TP {:.2} mono_corr={:+.2}",
+                                t.name, t.ext, t.sample_rate,
+                                t.bits_per_sample.map(|b| b.to_string())
+                                    .unwrap_or_else(|| "-".into()),
+                                t.channels, t.duration_secs, decode_ms,
+                                measure_ms, t.lufs, t.true_peak_db, t.mono_corr));
                             self.status = format!("{} tracks loaded.", self.tracks.len() + 1);
                             self.tracks.push(t);
                         }
@@ -156,6 +231,8 @@ impl App {
                 }
                 Msg::UpdateCheck(r, force) => match r {
                     Ok(Some(rel)) => {
+                        diag::log(format!("update check: latest v{}, current v{}, force={force}",
+                            rel.version, updater::VERSION));
                         if force || updater::update_available(&rel) {
                             self.update_status = format!(
                                 "Version {} is available.", rel.version);
@@ -164,7 +241,10 @@ impl App {
                             self.update_status = "You're up to date.".into();
                         }
                     }
-                    Ok(None) => self.update_status = "You're up to date.".into(),
+                    Ok(None) => {
+                        diag::log("update check: no release found");
+                        self.update_status = "You're up to date.".into();
+                    }
                     Err(e) => {
                         self.update_status = format!("Update check failed: {e}");
                         diag::log(&self.update_status);
@@ -229,12 +309,20 @@ fn fmt_dur(secs: f64) -> String {
 fn export_all(tracks: &[Track], plans: &[Plan], dir: &PathBuf,
               target: f32, ceiling: f32, mode: Mode) -> Result<Vec<String>, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let batch_t0 = std::time::Instant::now();
     let mut rows = Vec::new();
     let mut lines = Vec::new();
     for (t, p) in tracks.iter().zip(plans) {
+        let t0 = std::time::Instant::now();
         let out = audio::export_leveled(t, p.gain_db, dir)?;
+        let write_ms = t0.elapsed().as_millis();
         // Verify: re-measure the exported file.
         let after = audio::measure(&out)?;
+        diag::log(format!(
+            "exported {} gain={:+.2}dB clamped={} write={}ms re-measure {:.2} LUFS (delta vs target {:+.2}) TP {:.2}",
+            out.file_name().unwrap_or_default().to_string_lossy(),
+            p.gain_db, p.limited, write_ms, after.lufs,
+            after.lufs - target, after.true_peak_db));
         rows.push((t.clone(), *p, after.clone(), out.clone()));
         lines.push(format!("{} → {:.1} LUFS (gain {:+.1} dB{})",
             out.file_name().unwrap_or_default().to_string_lossy(),
@@ -243,6 +331,13 @@ fn export_all(tracks: &[Track], plans: &[Plan], dir: &PathBuf,
     }
     // Plain-text report next to the exports.
     let report = write_report(&rows, dir, target, ceiling, mode)?;
+    let wall = batch_t0.elapsed().as_secs_f64();
+    let audio_secs: f64 = tracks.iter().map(|t| t.duration_secs).sum();
+    diag::log(format!(
+        "export batch done: {} track(s), {:.1} audio-min, wall {:.2}s, {:.1}x realtime, report {}",
+        rows.len(), audio_secs / 60.0, wall,
+        if wall > 0.0 { audio_secs / wall } else { 0.0 },
+        report.display()));
     lines.push(format!("Report: {}", report.display()));
     lines.insert(0, format!("Exported {} track(s) to {}", rows.len(), dir.display()));
     Ok(lines)
@@ -259,6 +354,7 @@ fn write_report(rows: &[(Track, Plan, Track, PathBuf)], dir: &PathBuf,
     let mode_name = match mode {
         Mode::PerTrack => "every track to target",
         Mode::AlbumAverage => "album average to target (balance kept)",
+        Mode::Analyze => "analyze only",
     };
     let mut s = String::new();
     s.push_str("Output format: WAV (lossless; lossy inputs are not re-encoded).\n");
@@ -288,36 +384,170 @@ fn write_report(rows: &[(Track, Plan, Track, PathBuf)], dir: &PathBuf,
     Ok(path)
 }
 
+fn write_analysis_report(tracks: &[Track], dir: &PathBuf) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut path = dir.join("leveling-analysis.txt");
+    if path.exists() {
+        path = dir.join(format!("leveling-analysis-{secs}.txt"));
+    }
+    let mut s = String::new();
+    s.push_str(&format!("Leveling Reality analysis (no audio written)\nDate (unix): {secs}\n\n"));
+    s.push_str(&format!("{:<40} {:>6} {:>9} {:>9} {:>9}  {}\n",
+        "Track", "Length", "LUFS", "True peak", "Mono corr", "Format"));
+    for t in tracks {
+        s.push_str(&format!("{:<40} {:>6} {:>9.1} {:>9.1} {:>+9.2}  {} {} Hz {}ch\n",
+            truncate(&t.name, 40), fmt_dur(t.duration_secs), t.lufs,
+            t.true_peak_db, t.mono_corr, t.ext, t.sample_rate, t.channels));
+    }
+    if let Some(avg) = audio::album_average_lufs(tracks) {
+        let vals: Vec<f32> = tracks.iter().map(|t| t.lufs)
+            .filter(|v| *v > -69.0).collect();
+        let spread = if vals.len() < 2 { 0.0 } else {
+            vals.iter().cloned().fold(f32::MIN, f32::max)
+                - vals.iter().cloned().fold(f32::MAX, f32::min)
+        };
+        s.push_str(&format!("\nAlbum average: {avg:.1} LUFS, spread {spread:.1} LU across {} track(s).\n",
+            tracks.len()));
+    }
+    std::fs::write(&path, s).map_err(|e| e.to_string())?;
+    diag::log(format!("analysis report written: {}", path.display()));
+    Ok(path)
+}
+
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_string() }
     else { s.chars().take(n - 1).collect::<String>() + "…" }
 }
 
-/// Knob like Mastering Reality's: drag vertically, arc + pointer.
-fn knob(ui: &mut egui::Ui, label: &str, value: &mut f32,
-        min: f32, max: f32, fmt: &dyn Fn(f32) -> String) -> bool {
-    let mut changed = false;
-    ui.vertical(|ui| {
-        let (rect, resp) = ui.allocate_exact_size(
-            egui::vec2(76.0, 76.0), egui::Sense::drag());
-        if resp.dragged() {
-            let dv = -resp.drag_delta().y * (max - min) / 220.0;
-            let nv = (*value + dv).clamp(min, max);
-            if (nv - *value).abs() > 0.0001 { *value = nv; changed = true; }
+/// Knob with Mastering Reality's proven feel: vertical drag at
+/// 0.004 normalized/px (full range in 250 px), Shift = fine
+/// (0.0008), double-click resets, scroll wheel steps.
+/// `raw` is the persistent unsnapped position (see App fields);
+/// returns the display value (snapped to detents, or 0.1 steps).
+#[allow(clippy::too_many_arguments)]
+fn knob(ui: &mut egui::Ui, label: &str, raw: &mut f32, min: f32, max: f32,
+        default: f32, detents: Option<&[f32]>, gesture: &mut Gesture,
+        fmt: &dyn Fn(f32) -> String) -> f32 {
+    let display_of = |v: f32| -> f32 {
+        match detents {
+            Some(ds) => *ds.iter()
+                .min_by(|a, b| (v - **a).abs()
+                    .partial_cmp(&(v - **b).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal))
+                .unwrap_or(&default),
+            None => (v * 10.0).round() / 10.0,
         }
+    };
+    let prev_display = display_of(*raw);
+    let mut display = prev_display;
+    ui.vertical_centered(|ui| {
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(84.0, 84.0), egui::Sense::click_and_drag());
+        let ctx = ui.ctx().clone();
+        let now = ctx.input(|i| i.time);
+        if resp.hovered() || resp.dragged() {
+            ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        if resp.drag_started() {
+            *gesture = Gesture { active: true, start_val: display,
+                start_time: now, last_time: now, ..Default::default() };
+            let win = ctx.content_rect();
+            diag::log(format!(
+                "knob {label} drag start: value={display:.1} scale={:.2} window={:.0}x{:.0}pt",
+                ctx.pixels_per_point(), win.width(), win.height()));
+        }
+        if resp.dragged() {
+            let dy = resp.drag_delta().y;
+            let fine = ctx.input(|i| i.modifiers.shift);
+            let speed = if fine { 0.0008 } else { 0.004 }; // MR values
+            *raw = (*raw - dy * speed * (max - min)).clamp(min, max);
+            gesture.frames += 1;
+            gesture.sum_dy += dy;
+            let dt_ms = (now - gesture.last_time) * 1000.0;
+            if dt_ms > gesture.max_frame_ms { gesture.max_frame_ms = dt_ms; }
+            gesture.last_time = now;
+            display = display_of(*raw);
+            if (display - prev_display).abs() > 0.001 {
+                diag::log(format!("knob {label} step: {prev_display:.1} -> {display:.1}"));
+            }
+        }
+        if resp.drag_stopped() && gesture.active {
+            gesture.active = false;
+            let dur = (now - gesture.start_time).max(0.001);
+            diag::log(format!(
+                "knob {label} drag end: {:.1} -> {:.1}, {:.2}s, {} frames, sum_dy={:.0}px, avg frame {:.1}ms, max frame {:.1}ms, scale={:.2}",
+                gesture.start_val, display, dur, gesture.frames,
+                gesture.sum_dy, dur * 1000.0 / gesture.frames.max(1) as f64,
+                gesture.max_frame_ms, ctx.pixels_per_point()));
+        }
+        if resp.double_clicked() {
+            *raw = default;
+            display = display_of(*raw);
+            diag::log(format!("knob {label} double-click reset -> {display:.1}"));
+        }
+        if resp.hovered() {
+            let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.0 {
+                gesture.scroll_accum += scroll;
+                if gesture.scroll_accum.abs() >= 24.0 {
+                    let dir = gesture.scroll_accum.signum();
+                    gesture.scroll_accum = 0.0;
+                    match detents {
+                        Some(ds) => {
+                            let idx = ds.iter().position(|d| (*d - display).abs() < 0.01)
+                                .unwrap_or(3);
+                            let next = (idx as i32 + dir as i32)
+                                .clamp(0, ds.len() as i32 - 1) as usize;
+                            *raw = ds[next];
+                        }
+                        None => {
+                            let step = if ctx.input(|i| i.modifiers.shift) { 0.1 } else { 0.5 };
+                            *raw = (*raw + dir * step).clamp(min, max);
+                        }
+                    }
+                    display = display_of(*raw);
+                    diag::log(format!("knob {label} scroll -> {display:.1}"));
+                }
+            }
+        }
+        // Draw: MR-style arc + ticks + pointer.
         let c = rect.center();
-        let r = 30.0;
-        let p = ui.painter();
-        p.circle_filled(c, r, egui::Color32::from_rgb(0x1a, 0x22, 0x30));
-        p.circle_stroke(c, r, egui::Stroke::new(1.5, egui::Color32::from_rgb(0x2d, 0xc8, 0xdc)));
-        let frac = (*value - min) / (max - min);
-        let ang = std::f32::consts::PI * 0.75 + frac * std::f32::consts::PI * 1.5;
-        let tip = c + egui::vec2(ang.cos(), ang.sin()) * (r - 6.0);
-        p.line_segment([c, tip], egui::Stroke::new(3.0, egui::Color32::WHITE));
-        ui.label(egui::RichText::new(label).strong());
-        ui.label(fmt(*value));
+        let r = 32.0;
+        let painter = ui.painter();
+        let frac = ((display - min) / (max - min)).clamp(0.0, 1.0);
+        let start = std::f32::consts::FRAC_PI_4 * 3.0;
+        let sweep = std::f32::consts::FRAC_PI_2 * 3.0;
+        for i in 0..=10 {
+            let a = start + sweep * i as f32 / 10.0;
+            let d = egui::vec2(a.cos(), a.sin());
+            painter.line_segment([c + d * (r + 3.0), c + d * (r + 6.0)],
+                egui::Stroke::new(1.0, MUTED.gamma_multiply(0.6)));
+        }
+        painter.circle_filled(c, r, egui::Color32::from_rgb(0x16, 0x1e, 0x2c));
+        painter.circle_stroke(c, r, egui::Stroke::new(1.0,
+            CYAN.gamma_multiply(if resp.hovered() || resp.dragged() { 0.9 } else { 0.55 })));
+        let steps = 48;
+        for i in 0..steps {
+            let a0 = start + sweep * i as f32 / steps as f32;
+            let a1 = start + sweep * (i + 1) as f32 / steps as f32;
+            let lit = (i as f32 / steps as f32) <= frac;
+            painter.line_segment(
+                [c + egui::vec2(a0.cos(), a0.sin()) * (r - 3.0),
+                 c + egui::vec2(a1.cos(), a1.sin()) * (r - 3.0)],
+                egui::Stroke::new(3.0, if lit { CYAN }
+                    else { egui::Color32::from_rgb(0x24, 0x30, 0x42) }));
+        }
+        let ang = start + sweep * frac;
+        let d = egui::vec2(ang.cos(), ang.sin());
+        painter.line_segment([c + d * r * 0.30, c + d * r * 0.68],
+            egui::Stroke::new(2.5, egui::Color32::WHITE));
+        painter.circle_filled(c, 2.5, CYAN);
+        ui.label(egui::RichText::new(label).color(MUTED).size(11.0));
+        ui.label(egui::RichText::new(fmt(display)).strong().size(14.0));
     });
-    changed
+    display
 }
 
 impl eframe::App for App {
@@ -328,216 +558,374 @@ impl eframe::App for App {
         // Drag and drop
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter()
             .map(|f| f.path().to_path_buf()).collect());
-        if !dropped.is_empty() { self.add_paths(dropped); }
+        if !dropped.is_empty() {
+            diag::log(format!("drag/drop: {} file(s) dropped", dropped.len()));
+            self.add_paths(dropped);
+        }
 
-        egui::CentralPanel::default().show(ui, |ui| {
+        // Startup diagnostics once (first frame has real scale).
+        if !self.startup_logged {
+            self.startup_logged = true;
+            let win = ctx.content_rect();
+            diag::log(format!(
+                "startup: v{} os={} arch={} cpu_cores={} scale={:.2} native_scale={} zoom={:.2} window={:.0}x{:.0}pt monitor={} refresh=not-exposed-by-egui export_folder={}",
+                updater::VERSION, std::env::consts::OS, std::env::consts::ARCH,
+                std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
+                ctx.pixels_per_point(),
+                ctx.native_pixels_per_point().map(|v| format!("{v:.2}"))
+                    .unwrap_or_else(|| "?".into()),
+                ctx.zoom_factor(), win.width(), win.height(),
+                ctx.input(|i| i.viewport().monitor_size)
+                    .map(|m| format!("{:.0}x{:.0}", m.x, m.y))
+                    .unwrap_or_else(|| "?".into()),
+                self.export_dir.display()));
+        }
+        // Screenshot arm: settings closed for one frame, then capture.
+        if self.screenshot_arm {
+            self.screenshot_arm = false;
+            self.screenshot_pending = Some("main");
+            let tx = self.tx.clone();
+            ctx.request_screenshot(move |image| {
+                let _ = tx.send(Msg::Screenshot(image));
+            });
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new()
+                .fill(egui::Color32::from_rgb(0x05, 0x07, 0x0b))
+                .inner_margin(egui::Margin::same(16)))
+            .show(ui, |ui| {
+            // Export bar pinned to the bottom.
+            egui::Panel::bottom("export_bar")
+                .frame(egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(0x0c, 0x12, 0x1e))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(0x1e, 0x2a, 0x3d)))
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::same(12)))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let can = !self.tracks.is_empty() && self.busy == 0;
+                        let btn = egui::Button::new(
+                            egui::RichText::new(if self.mode == Mode::Analyze {
+                                "Save report"
+                            } else { "Export leveled copies" })
+                                .size(15.0).strong())
+                            .fill(egui::Color32::from_rgb(0x1d, 0x4e, 0x89))
+                            .min_size(egui::vec2(210.0, 38.0));
+                        if ui.add_enabled(can, btn).clicked() { self.export(); }
+                        if self.busy > 0 { ui.spinner(); ui.label("Working…"); }
+                        ui.separator();
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("Export to:").color(MUTED));
+                                ui.label(self.export_dir.display().to_string());
+                                if ui.button("Choose folder…").clicked() {
+                                    if let Some(dir) = rfd::FileDialog::new()
+                                        .set_directory(&self.export_dir).pick_folder() {
+                                        self.export_dir = dir;
+                                        let _ = std::fs::create_dir_all(diag::app_dir());
+                                        let _ = std::fs::write(diag::export_pref_path(),
+                                            self.export_dir.to_string_lossy().as_bytes());
+                                        diag::log(format!("export folder -> {}",
+                                            self.export_dir.display()));
+                                    }
+                                }
+                                if self.export_dir != diag::downloads_dir()
+                                    && ui.button("Use Downloads").clicked() {
+                                    self.export_dir = diag::downloads_dir();
+                                    let _ = std::fs::write(diag::export_pref_path(),
+                                        self.export_dir.to_string_lossy().as_bytes());
+                                }
+                            });
+                            ui.label(egui::RichText::new(
+                                "Originals are never touched. Exports are WAV at the source sample rate/bit depth; a leveling-report.txt is written with them.")
+                                .color(MUTED).size(11.0));
+                        });
+                    });
+                    if !self.status.is_empty() {
+                        ui.label(egui::RichText::new(&self.status).size(12.0));
+                    }
+                });
+
+            // Header
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("LEVELING REALITY").font(title_font_id(&ctx)));
-                ui.label(format!("v{}", updater::VERSION));
+                ui.label(egui::RichText::new(format!("v{}", updater::VERSION)).color(MUTED));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Settings").clicked() {
                         self.show_settings = !self.show_settings;
                     }
                 });
             });
+            ui.add_space(10.0);
             if self.update.is_some() {
-                ui.horizontal(|ui| {
-                    ui.colored_label(egui::Color32::from_rgb(0x2d, 0xc8, 0xdc),
-                        &self.update_status);
-                    if ui.button("Update now").clicked() { self.install_update(); }
-                    if ui.button("Dismiss").clicked() { self.update = None; }
+                card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(CYAN, &self.update_status);
+                        if ui.button("Update now").clicked() { self.install_update(); }
+                        if ui.button("Dismiss").clicked() { self.update = None; }
+                    });
                 });
+                ui.add_space(10.0);
             }
 
-            // Controls row, like the Mastering Reality loudness section
-            ui.horizontal(|ui| {
-                let mut t = self.target;
-                if knob(ui, "Target", &mut t, -24.0, -6.0,
-                        &|v| format!("{} LUFS", v.round() as i32)) {
-                    // Snap to platform detents, same as Mastering Reality.
-                    let snapped = *LUFS_DETENTS.iter()
-                        .min_by(|a, b| (t - **a).abs()
-                            .partial_cmp(&(t - **b).abs())
-                            .unwrap_or(std::cmp::Ordering::Equal))
-                        .unwrap_or(&-14.0);
-                    if (snapped - self.target).abs() > 0.01 {
-                        self.target = snapped;
-                        self.target_changed_at = ctx.input(|i| i.time);
-                    }
-                }
-                // Output gain readout: album-average offset, or spread note
-                ui.vertical(|ui| {
+            // Controls card (MR bridge style)
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        let mut raw = self.target_raw;
+                        let mut g = self.gestures[0].clone();
+                        let t = knob(ui, "Target", &mut raw, -19.0, -9.0, -14.0,
+                            Some(&LUFS_DETENTS), &mut g,
+                            &|v| format!("{} LUFS", v.round() as i32));
+                        self.target_raw = raw;
+                        self.gestures[0] = g;
+                        if (t - self.target).abs() > 0.01 {
+                            self.target = t;
+                            self.target_changed_at = ctx.input(|i| i.time);
+                        }
+                        // Platform name integrated under the knob.
+                        let age = ctx.input(|i| i.time) - self.target_changed_at;
+                        let alpha = if age < 2.5 {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                            1.0
+                        } else { 0.75 };
+                        ui.vertical_centered(|ui| {
+                            ui.label(egui::RichText::new(platform_label(self.target))
+                                .color(CYAN.gamma_multiply(alpha)).size(11.0));
+                        });
+                    });
                     ui.add_space(18.0);
-                    let plans = self.plans();
-                    let readout = if plans.is_empty() {
-                        "— dB".to_string()
-                    } else if self.mode == Mode::AlbumAverage {
-                        format!("{:+.1} dB", plans[0].gain_db)
-                    } else {
-                        let lo = plans.iter().map(|p| p.gain_db)
-                            .fold(f32::MAX, f32::min);
-                        let hi = plans.iter().map(|p| p.gain_db)
-                            .fold(f32::MIN, f32::max);
-                        if (hi - lo).abs() < 0.05 { format!("{hi:+.1} dB") }
-                        else { format!("{lo:+.1} … {hi:+.1} dB") }
-                    };
-                    ui.label(egui::RichText::new(readout).size(20.0).strong());
-                    ui.label("Output gain");
-                });
-                let mut c = self.ceiling;
-                if knob(ui, "Ceiling", &mut c, -6.0, 0.0,
-                        &|v| format!("{v:.1} dB")) {
-                    self.ceiling = (c * 10.0).round() / 10.0;
-                }
-                ui.vertical(|ui| {
-                    ui.label("Mode");
-                    ui.radio_value(&mut self.mode, Mode::PerTrack,
-                        "Every track to target");
-                    ui.radio_value(&mut self.mode, Mode::AlbumAverage,
-                        "Album average to target (keep balance)");
-                    if let Some(avg) = audio::album_average_lufs(&self.tracks) {
-                        ui.label(format!("Album average now: {avg:.1} LUFS"));
-                    }
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(26.0);
+                        let plans = self.plans();
+                        let readout = if self.mode == Mode::Analyze {
+                            "— dB".to_string()
+                        } else if plans.is_empty() {
+                            "— dB".to_string()
+                        } else if self.mode == Mode::AlbumAverage {
+                            format!("{:+.1} dB", plans[0].gain_db)
+                        } else {
+                            let lo = plans.iter().map(|p| p.gain_db)
+                                .fold(f32::MAX, f32::min);
+                            let hi = plans.iter().map(|p| p.gain_db)
+                                .fold(f32::MIN, f32::max);
+                            if (hi - lo).abs() < 0.05 { format!("{hi:+.1} dB") }
+                            else { format!("{lo:+.1} … {hi:+.1} dB") }
+                        };
+                        ui.label(egui::RichText::new(readout).size(22.0).strong());
+                        ui.label(egui::RichText::new("Output gain").color(MUTED).size(11.0));
+                    });
+                    ui.add_space(18.0);
+                    let mut raw = self.ceiling_raw;
+                    let mut g = self.gestures[1].clone();
+                    let c = knob(ui, "Ceiling", &mut raw, -6.0, 0.0, -1.0,
+                        None, &mut g, &|v| format!("{v:.1} dB"));
+                    self.ceiling_raw = raw;
+                    self.gestures[1] = g;
+                    self.ceiling = c;
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("Mode").color(MUTED).size(11.0));
+                        ui.add_space(4.0);
+                        // Segmented control
+                        egui::Frame::new()
+                            .fill(egui::Color32::from_rgb(0x08, 0x0d, 0x16))
+                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(0x1e, 0x2a, 0x3d)))
+                            .corner_radius(8.0)
+                            .inner_margin(egui::Margin::same(4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    for (mode, text) in [
+                                        (Mode::PerTrack, "Every track to target"),
+                                        (Mode::AlbumAverage, "Album average (keep balance)"),
+                                        (Mode::Analyze, "Analyze only"),
+                                    ] {
+                                        let sel = self.mode == mode;
+                                        let btn = egui::Button::new(text)
+                                            .fill(if sel {
+                                                egui::Color32::from_rgb(0x1d, 0x4e, 0x89)
+                                            } else { egui::Color32::TRANSPARENT })
+                                            .stroke(egui::Stroke::NONE);
+                                        if ui.add(btn).clicked() && !sel {
+                                            self.mode = mode;
+                                            diag::log(format!("mode -> {mode:?}"));
+                                        }
+                                    }
+                                });
+                            });
+                        if let Some(avg) = audio::album_average_lufs(&self.tracks) {
+                            ui.add_space(6.0);
+                            ui.label(egui::RichText::new(
+                                format!("Album average now: {avg:.1} LUFS"))
+                                .color(MUTED).size(11.0));
+                        }
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(
+                            "Drag knobs vertically · Shift = fine · scroll = step · double-click = reset")
+                            .color(MUTED).size(11.0));
+                    });
                 });
             });
-            // Platform fade label, same timing as Mastering Reality
-            let age = ctx.input(|i| i.time) - self.target_changed_at;
-            if age < 2.5 {
-                let alpha = (1.0 - (age / 2.5) as f32).clamp(0.0, 1.0);
-                ui.label(egui::RichText::new(platform_label(self.target))
-                    .color(egui::Color32::from_rgb(0x9f, 0xb8, 0xcc)
-                        .gamma_multiply(alpha)));
-                ctx.request_repaint_after(std::time::Duration::from_millis(50));
-            } else {
-                ui.label(platform_label(self.target));
-            }
+            ui.add_space(10.0);
 
-            ui.horizontal(|ui| {
-                if ui.button("Add tracks…").clicked() {
-                    if let Some(files) = rfd::FileDialog::new()
-                        .add_filter("Audio", &["wav", "wave", "aif", "aiff", "flac", "mp3", "mp2", "m4a", "aac", "mp4", "ogg", "oga", "caf", "mka"])
-                        .pick_files() {
-                        self.add_paths(files);
+            // Tracks card
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Add tracks…").clicked() {
+                        if let Some(files) = rfd::FileDialog::new()
+                            .add_filter("Audio", &["wav", "wave", "aif", "aiff", "flac", "mp3", "mp2", "m4a", "aac", "mp4", "ogg", "oga", "caf", "mka"])
+                            .pick_files() {
+                            diag::log(format!("picker: {} file(s) chosen", files.len()));
+                            self.add_paths(files);
+                        } else {
+                            diag::log("picker: cancelled");
+                        }
                     }
-                }
-                if ui.button("Clear").clicked() {
-                    self.tracks.clear();
-                    self.status = "Cleared.".into();
-                }
-                if ui.button("Reset").clicked() {
-                    self.target = -14.0;
-                    self.ceiling = -1.0;
-                    self.mode = Mode::PerTrack;
-                    self.target_changed_at = ctx.input(|i| i.time);
-                }
-            });
-
-            // Track table
-            let plans = self.plans();
-            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                egui::Grid::new("tracks").striped(true)
-                    .min_col_width(70.0).show(ui, |ui| {
-                    for h in ["Track", "Length", "LUFS", "True peak",
-                              "Gain", "LUFS after", "Mono corr", ""] {
-                        ui.strong(h);
+                    if ui.button("Clear").clicked() {
+                        diag::log(format!("cleared {} track(s)", self.tracks.len()));
+                        self.tracks.clear();
+                        self.status = "Cleared.".into();
                     }
-                    ui.end_row();
-                    let mut remove: Option<usize> = None;
-                    for (i, (t, p)) in self.tracks.iter().zip(&plans).enumerate() {
-                        ui.label(truncate(&t.name, 42));
-                        ui.label(fmt_dur(t.duration_secs));
-                        ui.label(if t.lufs <= -69.0 { "silent".into() }
-                                 else { format!("{:.1}", t.lufs) });
-                        ui.label(format!("{:.1} dBTP", t.true_peak_db));
-                        ui.label(format!("{:+.1} dB", p.gain_db));
-                        ui.label(if p.silent { "—".into() }
-                                 else { format!("{:.1}", t.lufs + p.gain_db) });
-                        ui.label(format!("{:+.2}", t.mono_corr));
-                        ui.horizontal(|ui| {
-                            if p.limited {
-                                ui.colored_label(egui::Color32::from_rgb(0xf0, 0xb4, 0x29),
-                                    "ceiling-limited");
-                            }
-                            if ui.small_button("✕").clicked() { remove = Some(i); }
-                        });
-                        ui.end_row();
+                    if ui.button("Reset").clicked() {
+                        self.target = -14.0; self.target_raw = -14.0;
+                        self.ceiling = -1.0; self.ceiling_raw = -1.0;
+                        self.mode = Mode::PerTrack;
+                        self.target_changed_at = ctx.input(|i| i.time);
+                        diag::log("controls reset to -14 LUFS / -1.0 dBTP / per-track");
                     }
-                    if let Some(i) = remove { self.tracks.remove(i); }
+                    if !self.tracks.is_empty() {
+                        ui.label(egui::RichText::new(
+                            format!("{} track(s)", self.tracks.len()))
+                            .color(MUTED).size(11.0));
+                    }
                 });
+                ui.add_space(8.0);
                 if self.tracks.is_empty() {
-                    ui.label("No tracks yet. Drop audio files anywhere in this window (WAV, AIFF, FLAC, MP3, M4A/AAC, OGG/Vorbis and more).");
-                }
-            });
-
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label("Export to:");
-                ui.label(self.export_dir.display().to_string());
-                if ui.button("Choose folder…").clicked() {
-                    if let Some(dir) = rfd::FileDialog::new()
-                        .set_directory(&self.export_dir).pick_folder() {
-                        self.export_dir = dir;
-                        let _ = std::fs::create_dir_all(diag::app_dir());
-                        let _ = std::fs::write(diag::export_pref_path(),
-                            self.export_dir.to_string_lossy().as_bytes());
+                    // Centered dashed drop zone
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 170.0),
+                        egui::Sense::hover());
+                    let painter = ui.painter();
+                    let dash = 8.0;
+                    let col = MUTED.gamma_multiply(0.55);
+                    let mut x = rect.left();
+                    while x < rect.right() {
+                        let x2 = (x + dash).min(rect.right());
+                        painter.line_segment([egui::pos2(x, rect.top()), egui::pos2(x2, rect.top())], egui::Stroke::new(1.0, col));
+                        painter.line_segment([egui::pos2(x, rect.bottom()), egui::pos2(x2, rect.bottom())], egui::Stroke::new(1.0, col));
+                        x += dash * 2.0;
                     }
-                }
-                if self.export_dir != diag::downloads_dir()
-                    && ui.button("Use Downloads").clicked() {
-                    self.export_dir = diag::downloads_dir();
-                    let _ = std::fs::write(diag::export_pref_path(),
-                        self.export_dir.to_string_lossy().as_bytes());
-                }
-            });
-            ui.horizontal(|ui| {
-                let can = !self.tracks.is_empty() && self.busy == 0;
-                if ui.add_enabled(can, egui::Button::new("Export leveled copies"))
-                    .clicked() {
-                    self.export();
-                }
-                if self.busy > 0 { ui.spinner(); ui.label("Working…"); }
-            });
-            ui.label("Originals are never touched. Exports are WAV at the source sample rate/bit depth (FLAC lossless, MP3 not re-encoded). A leveling-report.txt is written with the exports.");
-            ui.label(&self.status);
-
-            if self.show_settings {
-                ui.separator();
-                ui.heading("Settings");
-                ui.horizontal(|ui| {
-                    if ui.button("Check for updates").clicked() {
-                        self.update_status = "Checking…".into();
-                        self.spawn_update_check(false);
+                    let mut y = rect.top();
+                    while y < rect.bottom() {
+                        let y2 = (y + dash).min(rect.bottom());
+                        painter.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.left(), y2)], egui::Stroke::new(1.0, col));
+                        painter.line_segment([egui::pos2(rect.right(), y), egui::pos2(rect.right(), y2)], egui::Stroke::new(1.0, col));
+                        y += dash * 2.0;
                     }
-                    if ui.button("Reinstall / patch").clicked() {
-                        self.update_status = "Checking…".into();
-                        self.spawn_update_check(true);
-                    }
-                    ui.label(&self.update_status);
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Capture screenshots").clicked() {
-                        self.screenshot_pending = Some("main");
-                        let tx = self.tx.clone();
-                        ctx.request_screenshot(move |image| {
-                            let _ = tx.send(Msg::Screenshot(image));
+                    painter.text(rect.center() - egui::vec2(0.0, 14.0),
+                        egui::Align2::CENTER_CENTER,
+                        "Drop album tracks here",
+                        egui::FontId::proportional(17.0),
+                        egui::Color32::from_rgb(0xc8, 0xd4, 0xe4));
+                    painter.text(rect.center() + egui::vec2(0.0, 14.0),
+                        egui::Align2::CENTER_CENTER,
+                        "WAV, AIFF, FLAC, MP3, M4A/AAC, OGG/Vorbis and more — mixed formats fine",
+                        egui::FontId::proportional(11.5), MUTED);
+                } else {
+                    let plans = self.plans();
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        egui::Grid::new("tracks").striped(true)
+                            .min_col_width(72.0)
+                            .spacing(egui::vec2(14.0, 6.0))
+                            .show(ui, |ui| {
+                            for h in ["Track", "Length", "LUFS", "True peak",
+                                      "Gain", "LUFS after", "Mono corr", ""] {
+                                ui.label(egui::RichText::new(h).color(MUTED)
+                                    .size(11.0).strong());
+                            }
+                            ui.end_row();
+                            let mut remove: Option<usize> = None;
+                            for (i, (t, p)) in self.tracks.iter().zip(&plans).enumerate() {
+                                ui.label(truncate(&t.name, 42));
+                                ui.label(fmt_dur(t.duration_secs));
+                                ui.label(if t.lufs <= -69.0 { "silent".into() }
+                                         else { format!("{:.1}", t.lufs) });
+                                ui.label(format!("{:.1} dBTP", t.true_peak_db));
+                                ui.label(if self.mode == Mode::Analyze { "—".into() } else { format!("{:+.1} dB", p.gain_db) });
+                                ui.label(if p.silent || self.mode == Mode::Analyze { "—".into() }
+                                         else { format!("{:.1}", t.lufs + p.gain_db) });
+                                ui.label(format!("{:+.2}", t.mono_corr));
+                                ui.horizontal(|ui| {
+                                    if p.limited {
+                                        ui.colored_label(egui::Color32::from_rgb(0xf0, 0xb4, 0x29),
+                                            "ceiling-limited");
+                                    }
+                                    if ui.small_button("✕").clicked() { remove = Some(i); }
+                                });
+                                ui.end_row();
+                            }
+                            if let Some(i) = remove {
+                                diag::log(format!("removed track {}",
+                                    self.tracks[i].name));
+                                self.tracks.remove(i);
+                            }
                         });
-                    }
-                    ui.label("Saves main + settings as one tall PNG in Downloads.");
-                });
-                let mut diag_on = diag::enabled();
-                if ui.checkbox(&mut diag_on, "Diagnostics logging").changed() {
-                    diag::set_enabled(diag_on);
+                    });
                 }
-                ui.horizontal(|ui| {
-                    if ui.button("Copy log").clicked() {
-                        ctx.copy_text(diag::read_log());
-                        self.status = "Log copied.".into();
-                    }
-                    ui.label(diag::log_path().display().to_string());
-                });
-                ui.label(format!("Leveling Reality v{} — standalone album LUFS leveler. No playback, originals untouched.", updater::VERSION));
-            }
+            });
         });
+
+        // Settings as its own window, not inline.
+        if self.show_settings {
+            let mut open = true;
+            egui::Window::new("Settings")
+                .open(&mut open)
+                .resizable(false)
+                .default_width(460.0)
+                .show(&ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Check for updates").clicked() {
+                            self.update_status = "Checking…".into();
+                            self.spawn_update_check(false);
+                        }
+                        if ui.button("Reinstall / patch").clicked() {
+                            self.update_status = "Checking…".into();
+                            self.spawn_update_check(true);
+                        }
+                        ui.label(&self.update_status);
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Capture screenshots").clicked() {
+                            self.show_settings = false;
+                            self.screenshot_arm = true;
+                            ctx.request_repaint();
+                        }
+                        ui.label(egui::RichText::new(
+                            "Saves main + settings as one tall PNG in Downloads.")
+                            .color(MUTED).size(11.0));
+                    });
+                    ui.add_space(6.0);
+                    let mut diag_on = diag::enabled();
+                    if ui.checkbox(&mut diag_on, "Diagnostics logging").changed() {
+                        diag::set_enabled(diag_on);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Copy log").clicked() {
+                            ctx.copy_text(diag::read_log());
+                            self.status = "Log copied.".into();
+                        }
+                        ui.label(egui::RichText::new(diag::log_path().display().to_string())
+                            .color(MUTED).size(11.0));
+                    });
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(format!(
+                        "Leveling Reality v{} — standalone album LUFS leveler. No playback, originals untouched.",
+                        updater::VERSION)).color(MUTED).size(11.0));
+                });
+            if !open { self.show_settings = false; }
+        }
     }
 }
 
@@ -576,8 +964,8 @@ fn save_png(img: &egui::ColorImage, path: &PathBuf) -> Result<PathBuf, String> {
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Leveling Reality")
-        .with_inner_size([980.0, 720.0])
-        .with_min_inner_size([760.0, 560.0]);
+        .with_inner_size([1020.0, 740.0])
+        .with_min_inner_size([860.0, 600.0]);
     if let Some(icon) = eframe::icon_data::from_png_bytes(
         include_bytes!("../assets/icon.png")).ok() {
         viewport = viewport.with_icon(icon);
@@ -596,7 +984,7 @@ fn main() -> eframe::Result<()> {
 /// Orbitron title font, same registration guard as Mastering
 /// Reality (set_fonts binds next pass; using it same-frame panics).
 fn register_title_font(ctx: &egui::Context) {
-    let id = egui::Id::new("lr_orbitron_registered_pass");
+    let id = egui::Id::unique("lr_orbitron_registered_pass");
     if ctx.data(|d| d.get_temp::<u64>(id)).is_some() { return; }
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert("orbitron".to_owned(),
@@ -610,7 +998,7 @@ fn register_title_font(ctx: &egui::Context) {
 }
 fn title_font_id(ctx: &egui::Context) -> egui::FontId {
     let registered = ctx.data(|d| d.get_temp::<u64>(
-        egui::Id::new("lr_orbitron_registered_pass")));
+        egui::Id::unique("lr_orbitron_registered_pass")));
     if registered.map(|p| ctx.cumulative_pass_nr() > p).unwrap_or(false) {
         egui::FontId::new(20.0, egui::FontFamily::Name("orbitron".into()))
     } else {

@@ -133,6 +133,8 @@ pub enum Mode {
     /// Keep relative balance; shift the whole album so its
     /// energy-average LUFS hits the target.
     AlbumAverage,
+    /// Measure only: no gain, no audio export, report only.
+    Analyze,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -152,17 +154,21 @@ pub fn album_average_lufs(tracks: &[Track]) -> Option<f32> {
 
 pub fn plan_gains(tracks: &[Track], mode: Mode, target: f32, ceiling: f32) -> Vec<Plan> {
     let offset = match mode {
-        Mode::PerTrack => 0.0,
+        Mode::PerTrack | Mode::Analyze => 0.0,
         Mode::AlbumAverage => album_average_lufs(tracks)
             .map(|avg| target - avg).unwrap_or(0.0),
     };
     tracks.iter().map(|t| {
+        if mode == Mode::Analyze {
+            return Plan { gain_db: 0.0, limited: false, silent: t.lufs <= -69.0 };
+        }
         if t.lufs <= -69.0 {
             return Plan { gain_db: 0.0, limited: false, silent: true };
         }
         let want = match mode {
             Mode::PerTrack => target - t.lufs,
             Mode::AlbumAverage => offset,
+            Mode::Analyze => 0.0,
         };
         let max_gain = ceiling - t.true_peak_db;
         let gain = want.min(max_gain);
@@ -297,4 +303,19 @@ mod tests {
         assert_ne!(out, out2);
     }
 
+}
+
+#[cfg(test)]
+mod analyze_tests {
+    use super::*;
+    #[test]
+    fn analyze_mode_applies_no_gain() {
+        let t = vec![Track { path: "x.wav".into(), name: "x.wav".into(),
+            sample_rate: 48000, channels: 2, bits_per_sample: Some(16),
+            duration_secs: 1.0, lufs: -20.0, true_peak_db: -0.5,
+            mono_corr: 1.0, ext: "wav".into() }];
+        let p = plan_gains(&t, Mode::Analyze, -14.0, -1.0);
+        assert_eq!(p[0].gain_db, 0.0);
+        assert!(!p[0].limited);
+    }
 }
