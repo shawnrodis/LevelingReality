@@ -133,6 +133,7 @@ struct App {
     update: Option<updater::Release>,
     update_status: String,
     update_installing: bool,
+    update_deferred: bool,
     target_changed_at: f64,
     screenshot_pending: Option<&'static str>, // "main" then "settings"
     screenshot_main: Option<Arc<egui::ColorImage>>,
@@ -190,7 +191,7 @@ impl App {
             startup_logged: false, screenshot_arm: false,
             mode: Mode::PerTrack, status: "Drop album tracks here, or add them below.".into(),
             busy: 0, progress: None, cpu_pct: 0.0, cpu_peak: 0.0, cpu_sum: 0.0, cpu_samples: 0, just_exported: false, soft_clip: false, export_dir, show_settings: false, tx, rx,
-            update: None, update_status: String::new(), update_installing: false,
+            update: None, update_status: String::new(), update_installing: false, update_deferred: false,
             target_changed_at: -10.0, screenshot_pending: None, screenshot_main: None, screenshot_wait_frames: 0,
         };
         // CPU sampler thread: app-process %, ~3x/sec, off UI.
@@ -370,13 +371,25 @@ impl App {
                             // Fleet standard (Homestead/Picket):
                             // detected update/patch installs
                             // itself, no click needed.
-                            diag::log(format!(
-                                "auto-update: v{} detected (force={force}), installing automatically",
-                                rel.version));
-                            self.update_status = format!(
-                                "Updating to version {}…", rel.version);
-                            self.update = Some(rel);
-                            self.install_update();
+                            self.update = Some(rel.clone());
+                            if self.busy > 0 || !self.tracks.is_empty() {
+                                // Never interrupt work or lose
+                                // loaded tracks: banner + button,
+                                // auto-install when idle+empty.
+                                self.update_deferred = true;
+                                diag::log(format!(
+                                    "auto-update: v{} detected (force={force}) but deferred: busy={} tracks_loaded={}",
+                                    rel.version, self.busy, self.tracks.len()));
+                                self.update_status = format!(
+                                    "Version {} is available — will install when idle.", rel.version);
+                            } else {
+                                diag::log(format!(
+                                    "auto-update: v{} detected (force={force}), installing automatically",
+                                    rel.version));
+                                self.update_status = format!(
+                                    "Updating to version {}…", rel.version);
+                                self.install_update();
+                            }
                         } else {
                             self.update_status = "You're up to date.".into();
                         }
@@ -420,6 +433,14 @@ impl App {
             }
         }
         if self.busy > 0 { ctx.request_repaint_after(std::time::Duration::from_millis(100)); }
+        if self.update_deferred && !self.update_installing
+            && self.busy == 0 && self.tracks.is_empty()
+            && self.update.is_some() {
+            self.update_deferred = false;
+            diag::log("auto-update: idle and no tracks loaded, installing deferred update");
+            self.update_status = "Updating…".into();
+            self.install_update();
+        }
     }
 
     fn on_screenshot(&mut self, img: Arc<egui::ColorImage>, ctx: &egui::Context) {
@@ -988,7 +1009,7 @@ impl eframe::App for App {
                         ui.colored_label(CYAN, &self.update_status);
                         if !self.update_installing {
                             if ui.button("Update now").clicked() { self.install_update(); }
-                            if ui.button("Dismiss").clicked() { self.update = None; }
+                            if ui.button("Dismiss").clicked() { self.update = None; self.update_deferred = false; diag::log("auto-update: dismissed by user"); }
                         }
                     });
                 });
