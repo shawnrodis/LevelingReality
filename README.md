@@ -9,7 +9,7 @@ There's no playback in it on purpose.
 
 **[Download the latest release](https://github.com/shawnrodis/LevelingReality/releases/latest)**
 
-![Leveling Reality main window](docs/screenshots/leveling-reality-main-v1.png)
+![Leveling Reality main window](docs/screenshots/leveling-reality-main-v2.png)
 
 ## How it works
 

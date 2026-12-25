@@ -142,6 +142,11 @@ struct App {
     // photographed it mid-fade: a ghosted transparent overlay
     // over the main window (Shawn's capture, 2026-12-25).
     screenshot_wait_frames: u32,
+    // Settings window rect (points) + scale at capture time, so
+    // the settings shot can be cropped to the panel itself
+    // instead of stitching the whole window a second time.
+    settings_rect: Option<egui::Rect>,
+    screenshot_ppp: f32,
 }
 
 impl App {
@@ -192,7 +197,7 @@ impl App {
             mode: Mode::PerTrack, status: "Drop album tracks here, or add them below.".into(),
             busy: 0, progress: None, cpu_pct: 0.0, cpu_peak: 0.0, cpu_sum: 0.0, cpu_samples: 0, just_exported: false, soft_clip: false, export_dir, show_settings: false, tx, rx,
             update: None, update_status: String::new(), update_installing: false, update_deferred: false,
-            target_changed_at: -10.0, screenshot_pending: None, screenshot_main: None, screenshot_wait_frames: 0,
+            target_changed_at: -10.0, screenshot_pending: None, screenshot_main: None, screenshot_wait_frames: 0, settings_rect: None, screenshot_ppp: 1.0,
         };
         // CPU sampler thread: app-process %, ~3x/sec, off UI.
         {
@@ -459,7 +464,21 @@ impl App {
             Some("settings") => {
                 self.screenshot_pending = None;
                 if let Some(main) = self.screenshot_main.take() {
-                    let tall = concat_images(&main, &img);
+                    // Crop the second shot to the Settings panel
+                    // only; stitching the full window again gave
+                    // a tall duplicate with Settings floating in
+                    // it (Shawn's capture, 2026-12-25).
+                    let panel = self.settings_rect
+                        .and_then(|r| crop_image(&img, r, self.screenshot_ppp));
+                    diag::log(format!(
+                        "screenshot: main {}x{}, settings panel {}",
+                        main.size[0], main.size[1],
+                        panel.as_ref().map(|p| format!("{}x{}", p.size[0], p.size[1]))
+                            .unwrap_or_else(|| "rect unknown, full frame".into())));
+                    let tall = match &panel {
+                        Some(panel) => concat_images(&main, panel),
+                        None => concat_images(&main, &img),
+                    };
                     match save_png(&tall, &diag::downloads_dir()
                         .join("leveling-reality-screenshot.png")) {
                         Ok(p) => self.status = format!("Screenshot saved: {}", p.display()),
@@ -1245,7 +1264,7 @@ impl eframe::App for App {
         // Settings as its own window, not inline.
         if self.show_settings {
             let mut open = true;
-            egui::Window::new("Settings")
+            let settings_resp = egui::Window::new("Settings")
                 .open(&mut open)
                 .resizable(false)
                 .default_width(460.0)
@@ -1299,9 +1318,30 @@ impl eframe::App for App {
                         "Leveling Reality v{} — standalone album LUFS leveler. No playback, originals untouched.",
                         updater::VERSION)).color(MUTED).size(11.0));
                 });
+            if let Some(resp) = settings_resp {
+                self.settings_rect = Some(resp.response.rect);
+                self.screenshot_ppp = ctx.pixels_per_point();
+            }
             if !open { self.show_settings = false; }
         }
     }
+}
+
+/// Crop a screenshot to a rect given in egui points.
+fn crop_image(img: &egui::ColorImage, rect: egui::Rect,
+              ppp: f32) -> Option<egui::ColorImage> {
+    let x0 = (rect.min.x * ppp).floor().max(0.0) as usize;
+    let y0 = (rect.min.y * ppp).floor().max(0.0) as usize;
+    let x1 = ((rect.max.x * ppp).ceil() as usize).min(img.size[0]);
+    let y1 = ((rect.max.y * ppp).ceil() as usize).min(img.size[1]);
+    if x1 <= x0 || y1 <= y0 { return None; }
+    let (w, h) = (x1 - x0, y1 - y0);
+    let mut pixels = Vec::with_capacity(w * h);
+    for y in y0..y1 {
+        pixels.extend_from_slice(&img.pixels[y * img.size[0] + x0..y * img.size[0] + x1]);
+    }
+    Some(egui::ColorImage { size: [w, h],
+        source_size: egui::vec2(w as f32, h as f32), pixels })
 }
 
 fn concat_images(a: &egui::ColorImage, b: &egui::ColorImage) -> egui::ColorImage {
@@ -1310,9 +1350,10 @@ fn concat_images(a: &egui::ColorImage, b: &egui::ColorImage) -> egui::ColorImage
     let height = a.size[1] + sep + b.size[1];
     let mut pixels = vec![egui::Color32::from_rgb(0x11, 0x11, 0x18); width * height];
     for (img, y0) in [(a, 0usize), (b, a.size[1] + sep)] {
+        let x0 = (width - img.size[0]) / 2;
         for y in 0..img.size[1] {
             let src = &img.pixels[y * img.size[0]..(y + 1) * img.size[0]];
-            pixels[(y0 + y) * width..(y0 + y) * width + img.size[0]]
+            pixels[(y0 + y) * width + x0..(y0 + y) * width + x0 + img.size[0]]
                 .copy_from_slice(src);
         }
     }
@@ -1402,5 +1443,34 @@ mod layout_tests {
                 "controls {} > inner {inner} at window {window_w}",
                 super::CONTROLS_ROW_W);
         }
+    }
+}
+
+#[cfg(test)]
+mod screenshot_tests {
+    use super::*;
+    fn img(w: usize, h: usize) -> egui::ColorImage {
+        egui::ColorImage { size: [w, h],
+            source_size: egui::vec2(w as f32, h as f32),
+            pixels: vec![egui::Color32::BLACK; w * h] }
+    }
+    #[test]
+    fn settings_panel_crops_and_stitches_without_duplicating_window() {
+        // 1020x740 window, Settings panel ~460x180 at (540,470).
+        let frame = img(1020, 740);
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(540.0, 470.0), egui::vec2(460.0, 180.0));
+        let panel = crop_image(&frame, rect, 1.0).unwrap();
+        assert_eq!(panel.size, [460, 180]);
+        let tall = concat_images(&frame, &panel);
+        assert_eq!(tall.size, [1020, 740 + 8 + 180]);
+        // Scaled display: rect in points, image in pixels.
+        let frame2 = img(2040, 1480);
+        let panel2 = crop_image(&frame2, rect, 2.0).unwrap();
+        assert_eq!(panel2.size, [920, 360]);
+        // Out-of-bounds rect yields None, not a panic.
+        assert!(crop_image(&frame,
+            egui::Rect::from_min_size(egui::pos2(2000.0, 0.0),
+                egui::vec2(10.0, 10.0)), 1.0).is_none());
     }
 }
