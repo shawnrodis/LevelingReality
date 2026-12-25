@@ -93,8 +93,8 @@ impl App {
         for p in paths {
             let ext = p.extension().and_then(|e| e.to_str())
                 .unwrap_or("").to_ascii_lowercase();
-            if !matches!(ext.as_str(), "wav" | "flac" | "mp3") {
-                self.status = format!("Skipped {} (WAV, FLAC and MP3 only)",
+            if !matches!(ext.as_str(), "wav" | "wave" | "aif" | "aiff" | "flac" | "mp3" | "mp2" | "mp1" | "m4a" | "aac" | "mp4" | "ogg" | "oga" | "caf" | "mka" | "mkv") {
+                self.status = format!("Skipped {} (not a supported audio file)",
                     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
                 continue;
             }
@@ -261,6 +261,7 @@ fn write_report(rows: &[(Track, Plan, Track, PathBuf)], dir: &PathBuf,
         Mode::AlbumAverage => "album average to target (balance kept)",
     };
     let mut s = String::new();
+    s.push_str("Output format: WAV (lossless; lossy inputs are not re-encoded).\n");
     s.push_str(&format!("Leveling Reality report\nTarget: {} ({} LUFS)\nCeiling: {:.1} dBTP\nMode: {}\nDate (unix): {}\n\n",
         platform_label(target), target as i32, ceiling, mode_name, secs));
     s.push_str(&format!("{:<40} {:>6} {:>9} {:>9} {:>9} {:>9} {:>8}  {}\n",
@@ -414,7 +415,7 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 if ui.button("Add tracks…").clicked() {
                     if let Some(files) = rfd::FileDialog::new()
-                        .add_filter("Audio", &["wav", "flac", "mp3"])
+                        .add_filter("Audio", &["wav", "wave", "aif", "aiff", "flac", "mp3", "mp2", "m4a", "aac", "mp4", "ogg", "oga", "caf", "mka"])
                         .pick_files() {
                         self.add_paths(files);
                     }
@@ -464,7 +465,7 @@ impl eframe::App for App {
                     if let Some(i) = remove { self.tracks.remove(i); }
                 });
                 if self.tracks.is_empty() {
-                    ui.label("No tracks yet. Drop WAV, FLAC or MP3 files anywhere in this window.");
+                    ui.label("No tracks yet. Drop audio files anywhere in this window (WAV, AIFF, FLAC, MP3, M4A/AAC, OGG/Vorbis and more).");
                 }
             });
 

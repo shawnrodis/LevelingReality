@@ -11,7 +11,10 @@ There's no playback in it on purpose.
 
 ## How it works
 
-- Drop WAV, FLAC or MP3 tracks into the window (or use Add tracks).
+- Drop tracks into the window (or use Add tracks). Supported
+  input: WAV, AIFF, FLAC, MP3/MP2, M4A/AAC (including ALAC),
+  OGG/Vorbis, CAF, and audio in MKV/MKA. Mixed formats in one
+  batch are fine. Opus and WMA are not supported yet.
 - Each track gets measured: integrated LUFS (BS.1770, same
   measurement as Mastering Reality), true peak, length, and mono
   correlation.
@@ -29,8 +32,9 @@ There's no playback in it on purpose.
   default (or a folder you pick; it remembers). Originals are
   never touched, and an existing file is never overwritten.
   Exports are WAV at the source sample rate and bit depth.
-  FLAC comes out as lossless WAV, and MP3 as WAV too, so
-  nothing gets re-encoded lossy.
+  FLAC comes out as lossless WAV, and lossy inputs (MP3, AAC,
+  Vorbis) as WAV too, so nothing gets re-encoded lossy. The
+  report notes the output format.
 - A `leveling-report.txt` lands with the exports: per-track LUFS
   and true peak before/after (re-measured from the exported
   files), gain applied, and the album spread before and after.

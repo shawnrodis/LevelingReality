@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 eframe = { version = "0.37", features = ["wgpu"] }
-symphonia = { version = "0.5", features = ["mp3", "wav", "flac", "pcm"] }
+symphonia = { version = "0.5", features = ["all"] }
 hound = "3.5"
 rfd = "0.15"
 ureq = { version = "2", features = ["json", "tls"] }

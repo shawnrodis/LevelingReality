@@ -75,6 +75,7 @@ pub fn decode(path: &Path) -> Result<Decoded, String> {
 fn append_f32(buf: &AudioBufferRef<'_>, out: &mut Vec<f32>) {
     let ch = buf.spec().channels.count();
     let frames = buf.frames();
+    if frames == 0 { return; } // vorbis emits empty packets; symphonia panics on them
     // Convert channel-planar (any sample format) to interleaved f32
     // via symphonia's SampleBuffer.
     let mut sb = symphonia::core::audio::SampleBuffer::<f32>::new(
