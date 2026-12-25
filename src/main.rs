@@ -22,6 +22,10 @@ fn platform_label(t: f32) -> &'static str {
         _ => "",
     }
 }
+/// Controls row fixed widths: Target 190 + gap 12 + Output
+/// 150 + gap 12 + Ceiling 132. Must fit min window inner
+/// width (860 - panel margins 32 - card margins 28 = 800).
+const CONTROLS_ROW_W: f32 = 496.0;
 const MUTED: egui::Color32 = egui::Color32::from_rgb(0x8a, 0x99, 0xad);
 const CYAN: egui::Color32 = egui::Color32::from_rgb(0x2d, 0xc8, 0xdc);
 fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
@@ -47,9 +51,53 @@ struct Gesture {
     scroll_accum: f32,
 }
 
+/// Batch progress for import/measure and export: overall bar
+/// with elapsed + ETA from audio-minutes processed rate.
+/// (Per-file decode/measure has no callback, so per-file is
+/// shown as current file name; overall is exact.)
+struct Progress {
+    kind: &'static str, // "Measuring" | "Exporting"
+    total: usize,
+    done: usize,
+    current: String,
+    started: std::time::Instant,
+    audio_done: f64,
+    audio_total: f64, // 0 = unknown yet (import)
+    logged_pct: u32,
+}
+impl Progress {
+    fn new(kind: &'static str, total: usize, audio_total: f64) -> Self {
+        Self { kind, total, done: 0, current: String::new(),
+            started: std::time::Instant::now(),
+            audio_done: 0.0, audio_total, logged_pct: 0 }
+    }
+    fn fraction(&self) -> f32 {
+        if self.audio_total > 0.0 {
+            (self.audio_done / self.audio_total).clamp(0.0, 1.0) as f32
+        } else if self.total > 0 {
+            self.done as f32 / self.total as f32
+        } else { 0.0 }
+    }
+    fn eta_secs(&self) -> Option<f64> {
+        eta_from_fraction(self.started.elapsed().as_secs_f64(),
+            self.fraction() as f64)
+    }
+}
+fn eta_from_fraction(elapsed: f64, frac: f64) -> Option<f64> {
+    if frac <= 0.01 || frac >= 1.0 { return None; }
+    Some(elapsed * (1.0 - frac) / frac)
+}
+fn fmt_clock(secs: f64) -> String {
+    let s = secs.round().max(0.0) as u64;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s/3600, (s%3600)/60, s%60) }
+    else { format!("{}:{:02}", s/60, s%60) }
+}
+
 enum Msg {
     Measured(Result<(Track, u128, u128), String>),
     Exported(Result<Vec<String>, String>),
+    ExportProgress(usize, usize, String, f64, f64), // done,total,current,audio_done,audio_total
+    Cpu(f32), // app process CPU %, 100 = one core
     UpdateCheck(Result<Option<updater::Release>, String>, bool), // force offer
     Installed(Result<bool, String>),
     Screenshot(Arc<egui::ColorImage>),
@@ -71,6 +119,12 @@ struct App {
     mode: Mode,
     status: String,
     busy: usize,
+    progress: Option<Progress>,
+    cpu_pct: f32,
+    cpu_peak: f32,
+    cpu_sum: f64,
+    cpu_samples: u64,
+    just_exported: bool,
     export_dir: PathBuf,
     show_settings: bool,
     tx: Sender<Msg>,
@@ -110,10 +164,29 @@ impl App {
             gestures: [Gesture::default(), Gesture::default()],
             startup_logged: false, screenshot_arm: false,
             mode: Mode::PerTrack, status: "Drop album tracks here, or add them below.".into(),
-            busy: 0, export_dir, show_settings: false, tx, rx,
+            busy: 0, progress: None, cpu_pct: 0.0, cpu_peak: 0.0, cpu_sum: 0.0, cpu_samples: 0, just_exported: false, export_dir, show_settings: false, tx, rx,
             update: None, update_status: String::new(),
             target_changed_at: -10.0, screenshot_pending: None, screenshot_main: None,
         };
+        // CPU sampler thread: app-process %, ~3x/sec, off UI.
+        {
+            let tx = app.tx.clone();
+            std::thread::spawn(move || {
+                let pid = sysinfo::get_current_pid()
+                    .unwrap_or(sysinfo::Pid::from_u32(0));
+                let mut sys = sysinfo::System::new();
+                loop {
+                    sys.refresh_processes(
+                        sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+                    if let Some(proc_) = sys.process(pid) {
+                        if tx.send(Msg::Cpu(proc_.cpu_usage())).is_err() {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+            });
+        }
         app.spawn_update_check(false);
         app
     }
@@ -160,6 +233,13 @@ impl App {
             });
         }
         diag::log(format!("add_paths: {total} file(s) offered, {accepted} accepted"));
+        if accepted > 0 {
+            match &mut self.progress {
+                Some(pr) if pr.kind == "Measuring" => { pr.total += accepted; }
+                _ => { self.progress = Some(Progress::new("Measuring", accepted, 0.0));
+                       self.cpu_peak = 0.0; self.cpu_sum = 0.0; self.cpu_samples = 0; }
+            }
+        }
     }
 
     fn plans(&self) -> Vec<Plan> {
@@ -168,6 +248,7 @@ impl App {
 
     fn export(&mut self) {
         if self.tracks.is_empty() { return; }
+        self.just_exported = false;
         if self.mode == Mode::Analyze {
             // Analyze only: write the analysis report, no audio.
             let tracks = self.tracks.clone();
@@ -188,14 +269,17 @@ impl App {
         let tracks = self.tracks.clone();
         let dir = self.export_dir.clone();
         let (target, ceiling, mode) = (self.target, self.ceiling, self.mode);
+        self.cpu_peak = 0.0; self.cpu_sum = 0.0; self.cpu_samples = 0;
+        self.progress = Some(Progress::new("Exporting", tracks.len(),
+            tracks.iter().map(|t| t.duration_secs).sum()));
         self.busy += 1;
         diag::log(format!("export start: {} track(s), target {:.0} LUFS ({}), ceiling {:.1} dBTP, mode {:?}, folder {}",
             tracks.len(), target, platform_label(target), ceiling, mode, dir.display()));
         self.status = "Exporting leveled copies…".into();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Exported(export_all(
-                &tracks, &plans, &dir, target, ceiling, mode)));
+            let r = export_all(&tracks, &plans, &dir, target, ceiling, mode, &tx);
+            let _ = tx.send(Msg::Exported(r));
         });
     }
 
@@ -204,6 +288,19 @@ impl App {
             match msg {
                 Msg::Measured(r) => {
                     self.busy = self.busy.saturating_sub(1);
+                    if let Ok((t, _, _)) = &r {
+                        if let Some(pr) = &mut self.progress {
+                            if pr.kind == "Measuring" {
+                                pr.done += 1;
+                                pr.audio_done += t.duration_secs;
+                                pr.current = t.name.clone();
+                            }
+                        }
+                    } else if let Some(pr) = &mut self.progress {
+                        if pr.kind == "Measuring" { pr.done += 1; }
+                    }
+                    self.log_progress_milestone();
+                    if self.busy == 0 { self.finish_progress(); }
                     match r {
                         Ok((t, decode_ms, measure_ms)) => {
                             diag::log(format!(
@@ -219,10 +316,20 @@ impl App {
                         Err(e) => { self.status = e.clone(); diag::log(e); }
                     }
                 }
+                Msg::ExportProgress(done, total, current, ad, at) => {
+                    if let Some(pr) = &mut self.progress {
+                        pr.done = done; pr.total = total;
+                        pr.current = current;
+                        pr.audio_done = ad; pr.audio_total = at;
+                    }
+                    self.log_progress_milestone();
+                }
                 Msg::Exported(r) => {
                     self.busy = self.busy.saturating_sub(1);
+                    if self.busy == 0 { self.finish_progress(); }
                     match r {
                         Ok(lines) => {
+                            self.just_exported = true;
                             self.status = lines.join("\n");
                             diag::log(self.status.clone());
                         }
@@ -250,6 +357,14 @@ impl App {
                         diag::log(&self.update_status);
                     }
                 },
+                Msg::Cpu(pct) => {
+                    self.cpu_pct = pct;
+                    if self.progress.is_some() {
+                        if pct > self.cpu_peak { self.cpu_peak = pct; }
+                        self.cpu_sum += pct as f64;
+                        self.cpu_samples += 1;
+                    }
+                }
                 Msg::Screenshot(img) => self.on_screenshot(img, ctx),
                 Msg::Installed(r) => match r {
                     Ok(true) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -290,6 +405,36 @@ impl App {
         }
     }
 
+    fn finish_progress(&mut self) {
+        if let Some(pr) = self.progress.take() {
+            let avg = if self.cpu_samples > 0 {
+                self.cpu_sum / self.cpu_samples as f64 } else { 0.0 };
+            diag::log(format!(
+                "batch {} done: {}/{} tracks, elapsed {}, CPU (this app) avg {:.0}% peak {:.0}% ({:.1} cores peak)",
+                pr.kind, pr.done, pr.total,
+                fmt_clock(pr.started.elapsed().as_secs_f64()),
+                avg, self.cpu_peak, self.cpu_peak / 100.0));
+        }
+    }
+
+    fn log_progress_milestone(&mut self) {
+        if let Some(pr) = &mut self.progress {
+            let pct = (pr.fraction() * 100.0) as u32;
+            for m in [25u32, 50, 75, 100] {
+                if pct >= m && pr.logged_pct < m {
+                    pr.logged_pct = m;
+                    diag::log(format!(
+                        "progress {}: {}% ({}/{} tracks, {:.1}/{:.1} audio-min, elapsed {}, ETA {})",
+                        pr.kind, m, pr.done, pr.total,
+                        pr.audio_done / 60.0, pr.audio_total / 60.0,
+                        fmt_clock(pr.started.elapsed().as_secs_f64()),
+                        pr.eta_secs().map(fmt_clock)
+                            .unwrap_or_else(|| "-".into())));
+                }
+            }
+        }
+    }
+
     fn install_update(&mut self) {
         if let Some(rel) = self.update.clone() {
             self.update_status = "Downloading update…".into();
@@ -301,18 +446,37 @@ impl App {
     }
 }
 
+fn open_folder(dir: &PathBuf) {
+    let r = if cfg!(target_os = "windows") {
+        std::process::Command::new("explorer").arg(dir).spawn()
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(dir).spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(dir).spawn()
+    };
+    match r {
+        Ok(_) => diag::log(format!("opened export folder {}", dir.display())),
+        Err(e) => diag::log(format!("open export folder {} failed: {e}", dir.display())),
+    }
+}
+
 fn fmt_dur(secs: f64) -> String {
     let s = secs.round() as u64;
     format!("{}:{:02}", s / 60, s % 60)
 }
 
 fn export_all(tracks: &[Track], plans: &[Plan], dir: &PathBuf,
-              target: f32, ceiling: f32, mode: Mode) -> Result<Vec<String>, String> {
+              target: f32, ceiling: f32, mode: Mode,
+              tx: &Sender<Msg>) -> Result<Vec<String>, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let batch_t0 = std::time::Instant::now();
     let mut rows = Vec::new();
     let mut lines = Vec::new();
-    for (t, p) in tracks.iter().zip(plans) {
+    let audio_total: f64 = tracks.iter().map(|t| t.duration_secs).sum();
+    let mut audio_done = 0.0f64;
+    for (i, (t, p)) in tracks.iter().zip(plans).enumerate() {
+        let _ = tx.send(Msg::ExportProgress(i, tracks.len(),
+            t.name.clone(), audio_done, audio_total));
         let t0 = std::time::Instant::now();
         let out = audio::export_leveled(t, p.gain_db, dir)?;
         let write_ms = t0.elapsed().as_millis();
@@ -323,6 +487,9 @@ fn export_all(tracks: &[Track], plans: &[Plan], dir: &PathBuf,
             out.file_name().unwrap_or_default().to_string_lossy(),
             p.gain_db, p.limited, write_ms, after.lufs,
             after.lufs - target, after.true_peak_db));
+        audio_done += t.duration_secs;
+        let _ = tx.send(Msg::ExportProgress(i + 1, tracks.len(),
+            t.name.clone(), audio_done, audio_total));
         rows.push((t.clone(), *p, after.clone(), out.clone()));
         lines.push(format!("{} → {:.1} LUFS (gain {:+.1} dB{})",
             out.file_name().unwrap_or_default().to_string_lossy(),
@@ -442,7 +609,11 @@ fn knob(ui: &mut egui::Ui, label: &str, raw: &mut f32, min: f32, max: f32,
     };
     let prev_display = display_of(*raw);
     let mut display = prev_display;
-    ui.vertical_centered(|ui| {
+    // Fixed-width column: vertical_centered alone expands to all
+    // remaining width in a horizontal row, pushing siblings off
+    // the right edge (Shawn's 1020pt screenshot, 2026-12-25).
+    ui.allocate_ui_with_layout(egui::vec2(132.0, 132.0),
+        egui::Layout::top_down(egui::Align::Center), |ui| {
         let (rect, resp) = ui.allocate_exact_size(
             egui::vec2(84.0, 84.0), egui::Sense::click_and_drag());
         let ctx = ui.ctx().clone();
@@ -603,7 +774,7 @@ impl eframe::App for App {
                     .corner_radius(10.0)
                     .inner_margin(egui::Margin::same(12)))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let can = !self.tracks.is_empty() && self.busy == 0;
                         let btn = egui::Button::new(
                             egui::RichText::new(if self.mode == Mode::Analyze {
@@ -636,12 +807,55 @@ impl eframe::App for App {
                                     let _ = std::fs::write(diag::export_pref_path(),
                                         self.export_dir.to_string_lossy().as_bytes());
                                 }
+                                let open_btn = egui::Button::new(
+                                    egui::RichText::new("Open export folder")
+                                        .strong())
+                                    .fill(if self.just_exported {
+                                        egui::Color32::from_rgb(0x1d, 0x7a, 0x4e)
+                                    } else {
+                                        egui::Color32::from_rgb(0x12, 0x1a, 0x2a)
+                                    });
+                                if ui.add(open_btn).clicked() {
+                                    open_folder(&self.export_dir.clone());
+                                }
                             });
                             ui.label(egui::RichText::new(
                                 "Originals are never touched. Exports are WAV at the source sample rate/bit depth; a leveling-report.txt is written with them.")
                                 .color(MUTED).size(11.0));
                         });
                     });
+                    if let Some(pr) = &self.progress {
+                        ui.add_space(8.0);
+                        let frac = pr.fraction();
+                        ui.add(egui::ProgressBar::new(frac)
+                            .fill(CYAN)
+                            .desired_width(ui.available_width())
+                            .text(format!("{:.0}%", frac * 100.0)));
+                        let eta = pr.eta_secs()
+                            .map(|e| format!("ETA {}", fmt_clock(e)))
+                            .unwrap_or_else(|| "ETA …".into());
+                        ui.label(egui::RichText::new(format!(
+                            "{} {}/{} tracks{} · elapsed {} · {}",
+                            pr.kind, pr.done, pr.total,
+                            if pr.current.is_empty() { String::new() }
+                            else { format!(" · {}", truncate(&pr.current, 48)) },
+                            fmt_clock(pr.started.elapsed().as_secs_f64()), eta))
+                            .color(MUTED).size(11.5));
+                        let cores = std::thread::available_parallelism()
+                            .map(|n| n.get()).unwrap_or(1) as f32;
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(format!(
+                                "CPU (this app) {:.0}% · {:.1}/{:.0} cores",
+                                self.cpu_pct, self.cpu_pct / 100.0, cores))
+                                .color(MUTED).size(11.5));
+                            ui.add(egui::ProgressBar::new(
+                                (self.cpu_pct / (cores * 100.0)).clamp(0.0, 1.0))
+                                .fill(egui::Color32::from_rgb(0x7c, 0x6c, 0xf0))
+                                .desired_width(180.0));
+                        });
+                        ctx.request_repaint_after(
+                            std::time::Duration::from_millis(250));
+                    }
                     if !self.status.is_empty() {
                         ui.label(egui::RichText::new(&self.status).size(12.0));
                     }
@@ -669,10 +883,19 @@ impl eframe::App for App {
                 ui.add_space(10.0);
             }
 
-            // Controls card (MR bridge style)
+            // Controls card (MR bridge style). Two rows always:
+            // knobs, then mode. Fixed-width columns only — a
+            // vertical_centered in a horizontal row expands to
+            // all remaining width and clipped Ceiling/Mode off
+            // the right edge at 1020pt (2026-12-25 screenshot).
             card(ui, |ui| {
+                let avail = ui.available_width();
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
+                    // Target 190 + gap 12 + Output 150 + gap 12
+                    // + Ceiling 132 = 496, centered.
+                    ui.add_space(((avail - CONTROLS_ROW_W) / 2.0).max(0.0));
+                    ui.allocate_ui_with_layout(egui::vec2(190.0, 150.0),
+                        egui::Layout::top_down(egui::Align::Center), |ui| {
                         let mut raw = self.target_raw;
                         let mut g = self.gestures[0].clone();
                         let t = knob(ui, "Target", &mut raw, -19.0, -9.0, -14.0,
@@ -684,24 +907,20 @@ impl eframe::App for App {
                             self.target = t;
                             self.target_changed_at = ctx.input(|i| i.time);
                         }
-                        // Platform name integrated under the knob.
                         let age = ctx.input(|i| i.time) - self.target_changed_at;
                         let alpha = if age < 2.5 {
                             ctx.request_repaint_after(std::time::Duration::from_millis(50));
                             1.0
                         } else { 0.75 };
-                        ui.vertical_centered(|ui| {
-                            ui.label(egui::RichText::new(platform_label(self.target))
-                                .color(CYAN.gamma_multiply(alpha)).size(11.0));
-                        });
+                        ui.label(egui::RichText::new(platform_label(self.target))
+                            .color(CYAN.gamma_multiply(alpha)).size(11.0));
                     });
-                    ui.add_space(18.0);
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(26.0);
+                    ui.add_space(12.0);
+                    ui.allocate_ui_with_layout(egui::vec2(150.0, 150.0),
+                        egui::Layout::top_down(egui::Align::Center), |ui| {
+                        ui.add_space(30.0);
                         let plans = self.plans();
-                        let readout = if self.mode == Mode::Analyze {
-                            "— dB".to_string()
-                        } else if plans.is_empty() {
+                        let readout = if self.mode == Mode::Analyze || plans.is_empty() {
                             "— dB".to_string()
                         } else if self.mode == Mode::AlbumAverage {
                             format!("{:+.1} dB", plans[0].gain_db)
@@ -716,7 +935,7 @@ impl eframe::App for App {
                         ui.label(egui::RichText::new(readout).size(22.0).strong());
                         ui.label(egui::RichText::new("Output gain").color(MUTED).size(11.0));
                     });
-                    ui.add_space(18.0);
+                    ui.add_space(12.0);
                     let mut raw = self.ceiling_raw;
                     let mut g = self.gestures[1].clone();
                     let c = knob(ui, "Ceiling", &mut raw, -6.0, 0.0, -1.0,
@@ -724,53 +943,55 @@ impl eframe::App for App {
                     self.ceiling_raw = raw;
                     self.gestures[1] = g;
                     self.ceiling = c;
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("Mode").color(MUTED).size(11.0));
-                        ui.add_space(4.0);
-                        // Segmented control
-                        egui::Frame::new()
-                            .fill(egui::Color32::from_rgb(0x08, 0x0d, 0x16))
-                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(0x1e, 0x2a, 0x3d)))
-                            .corner_radius(8.0)
-                            .inner_margin(egui::Margin::same(4))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    for (mode, text) in [
-                                        (Mode::PerTrack, "Every track to target"),
-                                        (Mode::AlbumAverage, "Album average (keep balance)"),
-                                        (Mode::Analyze, "Analyze only"),
-                                    ] {
-                                        let sel = self.mode == mode;
-                                        let btn = egui::Button::new(text)
-                                            .fill(if sel {
-                                                egui::Color32::from_rgb(0x1d, 0x4e, 0x89)
-                                            } else { egui::Color32::TRANSPARENT })
-                                            .stroke(egui::Stroke::NONE);
-                                        if ui.add(btn).clicked() && !sel {
-                                            self.mode = mode;
-                                            diag::log(format!("mode -> {mode:?}"));
-                                        }
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(8.0);
+                // Mode row, centered, wraps at narrow widths.
+                ui.vertical_centered(|ui| {
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgb(0x08, 0x0d, 0x16))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(0x1e, 0x2a, 0x3d)))
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::same(4))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for (mode, text) in [
+                                    (Mode::PerTrack, "Every track to target"),
+                                    (Mode::AlbumAverage, "Album average (keep balance)"),
+                                    (Mode::Analyze, "Analyze only"),
+                                ] {
+                                    let sel = self.mode == mode;
+                                    let btn = egui::Button::new(text)
+                                        .fill(if sel {
+                                            egui::Color32::from_rgb(0x1d, 0x4e, 0x89)
+                                        } else { egui::Color32::TRANSPARENT })
+                                        .stroke(egui::Stroke::NONE);
+                                    if ui.add(btn).clicked() && !sel {
+                                        self.mode = mode;
+                                        diag::log(format!("mode -> {mode:?}"));
                                     }
-                                });
+                                }
                             });
-                        if let Some(avg) = audio::album_average_lufs(&self.tracks) {
-                            ui.add_space(6.0);
-                            ui.label(egui::RichText::new(
-                                format!("Album average now: {avg:.1} LUFS"))
-                                .color(MUTED).size(11.0));
-                        }
-                        ui.add_space(8.0);
+                        });
+                    if let Some(avg) = audio::album_average_lufs(&self.tracks) {
+                        ui.add_space(4.0);
                         ui.label(egui::RichText::new(
-                            "Drag knobs vertically · Shift = fine · scroll = step · double-click = reset")
+                            format!("Album average now: {avg:.1} LUFS"))
                             .color(MUTED).size(11.0));
-                    });
+                    }
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(
+                        "Drag knobs vertically · Shift = fine · scroll = step · double-click = reset")
+                        .color(MUTED).size(11.0));
                 });
             });
             ui.add_space(10.0);
 
-            // Tracks card
+            // Tracks card fills remaining height (no dead space).
+            let tracks_h = ui.available_height();
             card(ui, |ui| {
+                ui.set_min_height((tracks_h - 28.0).max(200.0));
                 ui.horizontal(|ui| {
                     if ui.button("Add tracks…").clicked() {
                         if let Some(files) = rfd::FileDialog::new()
@@ -803,8 +1024,9 @@ impl eframe::App for App {
                 ui.add_space(8.0);
                 if self.tracks.is_empty() {
                     // Centered dashed drop zone
+                    let drop_h = ui.available_height().max(150.0);
                     let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 170.0),
+                        egui::vec2(ui.available_width(), drop_h),
                         egui::Sense::hover());
                     let painter = ui.painter();
                     let dash = 8.0;
@@ -834,7 +1056,7 @@ impl eframe::App for App {
                         egui::FontId::proportional(11.5), MUTED);
                 } else {
                     let plans = self.plans();
-                    egui::ScrollArea::vertical().show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(ui.available_height().max(150.0)).show(ui, |ui| {
                         egui::Grid::new("tracks").striped(true)
                             .min_col_width(72.0)
                             .spacing(egui::vec2(14.0, 6.0))
@@ -1003,5 +1225,29 @@ fn title_font_id(ctx: &egui::Context) -> egui::FontId {
         egui::FontId::new(20.0, egui::FontFamily::Name("orbitron".into()))
     } else {
         egui::FontId::proportional(20.0)
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    #[test]
+    #[test]
+    fn eta_math() {
+        assert_eq!(super::eta_from_fraction(10.0, 0.0), None);
+        assert_eq!(super::eta_from_fraction(10.0, 1.0), None);
+        assert!((super::eta_from_fraction(10.0, 0.5).unwrap() - 10.0).abs() < 0.01);
+        assert!((super::eta_from_fraction(30.0, 0.75).unwrap() - 10.0).abs() < 0.01);
+        assert_eq!(super::fmt_clock(65.0), "1:05");
+        assert_eq!(super::fmt_clock(3661.0), "1:01:01");
+    }
+    #[test]
+    fn controls_row_fits_min_and_default_windows() {
+        // Inner widths after panel (16*2) + card (14*2) margins.
+        for window_w in [860.0f32, 1020.0, 1240.0] {
+            let inner = window_w - 32.0 - 28.0;
+            assert!(super::CONTROLS_ROW_W <= inner,
+                "controls {} > inner {inner} at window {window_w}",
+                super::CONTROLS_ROW_W);
+        }
     }
 }
