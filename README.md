@@ -41,6 +41,9 @@ There's no playback in it on purpose.
   FLAC comes out as lossless WAV, and lossy inputs (MP3, AAC,
   Vorbis) as WAV too, so nothing gets re-encoded lossy. The
   report notes the output format.
+- Measuring and exporting show a progress bar with ETA and a
+  CPU gauge, and there's an Open export folder button when
+  they're done.
 - A `leveling-report.txt` lands with the exports: per-track LUFS
   and true peak before/after, gain applied (and soft clip drive
   when used), and the album spread before and after.
