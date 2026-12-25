@@ -125,6 +125,7 @@ struct App {
     cpu_sum: f64,
     cpu_samples: u64,
     just_exported: bool,
+    soft_clip: bool,
     export_dir: PathBuf,
     show_settings: bool,
     tx: Sender<Msg>,
@@ -182,7 +183,7 @@ impl App {
             gestures: [Gesture::default(), Gesture::default()],
             startup_logged: false, screenshot_arm: false,
             mode: Mode::PerTrack, status: "Drop album tracks here, or add them below.".into(),
-            busy: 0, progress: None, cpu_pct: 0.0, cpu_peak: 0.0, cpu_sum: 0.0, cpu_samples: 0, just_exported: false, export_dir, show_settings: false, tx, rx,
+            busy: 0, progress: None, cpu_pct: 0.0, cpu_peak: 0.0, cpu_sum: 0.0, cpu_samples: 0, just_exported: false, soft_clip: false, export_dir, show_settings: false, tx, rx,
             update: None, update_status: String::new(),
             target_changed_at: -10.0, screenshot_pending: None, screenshot_main: None,
         };
@@ -286,17 +287,18 @@ impl App {
         let plans = self.plans();
         let tracks = self.tracks.clone();
         let dir = self.export_dir.clone();
-        let (target, ceiling, mode) = (self.target, self.ceiling, self.mode);
+        let (target, ceiling, mode, soft_clip) =
+            (self.target, self.ceiling, self.mode, self.soft_clip);
         self.cpu_peak = 0.0; self.cpu_sum = 0.0; self.cpu_samples = 0;
         self.progress = Some(Progress::new("Exporting", tracks.len(),
             tracks.iter().map(|t| t.duration_secs).sum()));
         self.busy += 1;
-        diag::log(format!("export start: {} track(s), target {:.0} LUFS ({}), ceiling {:.1} dBTP, mode {:?}, folder {}",
-            tracks.len(), target, platform_label(target), ceiling, mode, dir.display()));
+        diag::log(format!("export start: {} track(s), target {:.0} LUFS ({}), ceiling {:.1} dBTP, mode {:?}, soft_clip={}, folder {}",
+            tracks.len(), target, platform_label(target), ceiling, mode, soft_clip, dir.display()));
         self.status = "Exporting leveled copies…".into();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let r = export_all(&tracks, &plans, &dir, target, ceiling, mode, &tx);
+            let r = export_all(&tracks, &plans, &dir, target, ceiling, mode, soft_clip, &tx);
             let _ = tx.send(Msg::Exported(r));
         });
     }
@@ -484,40 +486,80 @@ fn fmt_dur(secs: f64) -> String {
 }
 
 fn export_all(tracks: &[Track], plans: &[Plan], dir: &PathBuf,
-              target: f32, ceiling: f32, mode: Mode,
+              target: f32, ceiling: f32, mode: Mode, soft_clip: bool,
               tx: &Sender<Msg>) -> Result<Vec<String>, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let batch_t0 = std::time::Instant::now();
+    let audio_total: f64 = tracks.iter().map(|t| t.duration_secs).sum();
+    // Desired LUFS per track (before ceiling clamp).
+    let offset = match mode {
+        Mode::AlbumAverage => audio::album_average_lufs(tracks)
+            .map(|avg| target - avg).unwrap_or(0.0),
+        _ => 0.0,
+    };
+    let want_gain: Vec<f32> = tracks.iter().map(|t| match mode {
+        Mode::PerTrack => target - t.lufs,
+        Mode::AlbumAverage => offset,
+        Mode::Analyze => 0.0,
+    }).collect();
+    // Parallel across tracks (24 cores shouldn't sit idle).
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let audio_done = std::sync::Mutex::new(0.0f64);
+    let results: Vec<Result<(Track, Plan, Track, PathBuf, f32), String>> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = tracks.iter().zip(plans)
+                .zip(&want_gain).map(|((t, p), want)| {
+                let done = &done;
+                let audio_done = &audio_done;
+                scope.spawn(move || {
+                    let _ = tx.send(Msg::ExportProgress(
+                        done.load(std::sync::atomic::Ordering::Relaxed),
+                        tracks.len(), t.name.clone(),
+                        *audio_done.lock().unwrap(), audio_total));
+                    let t0 = std::time::Instant::now();
+                    let info = audio::export_leveled_ex(
+                        t, p.gain_db, *want, ceiling, soft_clip, dir)?;
+                    let write_ms = t0.elapsed().as_millis();
+                    let mut after = t.clone();
+                    after.lufs = info.achieved_lufs;
+                    after.true_peak_db = info.true_peak_db;
+                    let desired = t.lufs + want;
+                    diag::log(format!(
+                        "exported {} gain={:+.2}dB clamped={} soft_clip_drive={:+.2}dB write={}ms achieved {:.2} LUFS (delta vs desired {:+.2}) TP {:.2}",
+                        info.path.file_name().unwrap_or_default().to_string_lossy(),
+                        p.gain_db, p.limited, info.drive_db, write_ms,
+                        info.achieved_lufs, info.achieved_lufs - desired,
+                        info.true_peak_db));
+                    let mut ad = audio_done.lock().unwrap();
+                    *ad += t.duration_secs;
+                    let ad_now = *ad;
+                    drop(ad);
+                    let n = done.fetch_add(1,
+                        std::sync::atomic::Ordering::Relaxed) + 1;
+                    let _ = tx.send(Msg::ExportProgress(n, tracks.len(),
+                        t.name.clone(), ad_now, audio_total));
+                    Ok((t.clone(), *p, after, info.path, info.drive_db))
+                })
+            }).collect();
+            handles.into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err("export thread panicked".into())))
+                .collect()
+        });
     let mut rows = Vec::new();
     let mut lines = Vec::new();
-    let audio_total: f64 = tracks.iter().map(|t| t.duration_secs).sum();
-    let mut audio_done = 0.0f64;
-    for (i, (t, p)) in tracks.iter().zip(plans).enumerate() {
-        let _ = tx.send(Msg::ExportProgress(i, tracks.len(),
-            t.name.clone(), audio_done, audio_total));
-        let t0 = std::time::Instant::now();
-        let out = audio::export_leveled(t, p.gain_db, dir)?;
-        let write_ms = t0.elapsed().as_millis();
-        // Verify: re-measure the exported file.
-        let after = audio::measure(&out)?;
-        diag::log(format!(
-            "exported {} gain={:+.2}dB clamped={} write={}ms re-measure {:.2} LUFS (delta vs target {:+.2}) TP {:.2}",
-            out.file_name().unwrap_or_default().to_string_lossy(),
-            p.gain_db, p.limited, write_ms, after.lufs,
-            after.lufs - target, after.true_peak_db));
-        audio_done += t.duration_secs;
-        let _ = tx.send(Msg::ExportProgress(i + 1, tracks.len(),
-            t.name.clone(), audio_done, audio_total));
-        rows.push((t.clone(), *p, after.clone(), out.clone()));
+    for r in results {
+        let (t, p, after, out, drive) = r?;
         lines.push(format!("{} → {:.1} LUFS (gain {:+.1} dB{})",
             out.file_name().unwrap_or_default().to_string_lossy(),
             after.lufs, p.gain_db,
-            if p.limited { ", ceiling-limited" } else { "" }));
+            if drive > 0.0 { format!(", soft clip +{drive:.1} dB") }
+            else if p.limited { ", ceiling-limited".into() }
+            else { String::new() }));
+        rows.push((t, p, after, out, drive));
     }
-    // Plain-text report next to the exports.
-    let report = write_report(&rows, dir, target, ceiling, mode)?;
+    let report = write_report(&rows, dir, target, ceiling, mode, soft_clip)?;
     let wall = batch_t0.elapsed().as_secs_f64();
-    let audio_secs: f64 = tracks.iter().map(|t| t.duration_secs).sum();
+    let audio_secs = audio_total;
     diag::log(format!(
         "export batch done: {} track(s), {:.1} audio-min, wall {:.2}s, {:.1}x realtime, report {}",
         rows.len(), audio_secs / 60.0, wall,
@@ -528,8 +570,8 @@ fn export_all(tracks: &[Track], plans: &[Plan], dir: &PathBuf,
     Ok(lines)
 }
 
-fn write_report(rows: &[(Track, Plan, Track, PathBuf)], dir: &PathBuf,
-                target: f32, ceiling: f32, mode: Mode) -> Result<PathBuf, String> {
+fn write_report(rows: &[(Track, Plan, Track, PathBuf, f32)], dir: &PathBuf,
+                target: f32, ceiling: f32, mode: Mode, soft_clip: bool) -> Result<PathBuf, String> {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let mut path = dir.join("leveling-report.txt");
@@ -543,16 +585,22 @@ fn write_report(rows: &[(Track, Plan, Track, PathBuf)], dir: &PathBuf,
     };
     let mut s = String::new();
     s.push_str("Output format: WAV (lossless; lossy inputs are not re-encoded).\n");
-    s.push_str(&format!("Leveling Reality report\nTarget: {} ({} LUFS)\nCeiling: {:.1} dBTP\nMode: {}\nDate (unix): {}\n\n",
-        platform_label(target), target as i32, ceiling, mode_name, secs));
+    s.push_str(&format!("Leveling Reality report\nTarget: {} ({} LUFS)\nCeiling: {:.1} dBTP\nMode: {}\nSoft clip: {}\nDate (unix): {}\n\n",
+        platform_label(target), target as i32, ceiling, mode_name,
+        if soft_clip { "on" } else { "off" }, secs));
     s.push_str(&format!("{:<40} {:>6} {:>9} {:>9} {:>9} {:>9} {:>8}  {}\n",
         "Track", "Length", "LUFS bef", "LUFS aft", "TP bef", "TP aft", "Gain", "Notes"));
-    for (t, p, after, _) in rows {
+    for (t, p, after, _, drive) in rows {
         s.push_str(&format!("{:<40} {:>6} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>+8.1}  {}\n",
             truncate(&t.name, 40), fmt_dur(t.duration_secs),
             t.lufs, after.lufs, t.true_peak_db, after.true_peak_db, p.gain_db,
-            if p.silent { "silent, untouched" }
-            else if p.limited { "ceiling-clamped" } else { "" }));
+            if p.silent { "silent, untouched".to_string() }
+            else if *drive > 0.0 {
+                format!("soft clip +{drive:.1} dB, delta {:+.2} LU",
+                    after.lufs - target)
+            }
+            else if p.limited { "ceiling-clamped".to_string() }
+            else { String::new() }));
     }
     let spread = |vals: &[f32]| -> f32 {
         let v: Vec<f32> = vals.iter().cloned().filter(|x| *x > -69.0).collect();
@@ -992,6 +1040,15 @@ impl eframe::App for App {
                                 }
                             });
                         });
+                    ui.add_space(6.0);
+                    if ui.checkbox(&mut self.soft_clip,
+                        "Soft clip to reach target (ceiling-limited tracks)")
+                        .changed() {
+                        diag::log(format!("soft clip -> {}", self.soft_clip));
+                    }
+                    ui.label(egui::RichText::new(
+                        "Off: gain stops at the ceiling. On: extra gain is soft-clipped so the track still hits the LUFS target.")
+                        .color(MUTED).size(11.0));
                     if let Some(avg) = audio::album_average_lufs(&self.tracks) {
                         ui.add_space(4.0);
                         ui.label(egui::RichText::new(
@@ -1099,7 +1156,8 @@ impl eframe::App for App {
                                 ui.horizontal(|ui| {
                                     if p.limited {
                                         ui.colored_label(egui::Color32::from_rgb(0xf0, 0xb4, 0x29),
-                                            "ceiling-limited");
+                                            if self.soft_clip { "soft clip" }
+                                            else { "ceiling-limited" });
                                     }
                                     if ui.small_button("✕").clicked() { remove = Some(i); }
                                 });

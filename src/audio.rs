@@ -183,10 +183,129 @@ pub fn plan_gains(tracks: &[Track], mode: Mode, target: f32, ceiling: f32) -> Ve
 /// symphonia in testing, so no FLAC writing for now.)
 /// Returns the written path. Never overwrites an existing file:
 /// a numeric suffix is added instead.
-pub fn export_leveled(track: &Track, gain_db: f32, out_dir: &Path) -> Result<PathBuf, String> {
+pub struct ExportInfo {
+    pub path: PathBuf,
+    pub drive_db: f32,       // extra gain pushed into soft clip (0 = none)
+    pub achieved_lufs: f32,  // measured on processed samples
+    pub true_peak_db: f32,
+}
+
+/// tanh soft clip toward ceiling, Mastering Reality curve
+/// family: y = ceil * tanh(x / ceil). Never hard clips,
+/// |y| < ceil always. Applied 4x oversampled (sinc interp,
+/// tanh, FIR decimation) to keep aliasing down.
+fn soft_clip_oversampled(samples: &[f32], channels: usize, ceil: f32) -> Vec<f32> {
+    let ch = channels.max(1);
+    let frames = samples.len() / ch;
+    // Decimation FIR: 64-tap windowed sinc at 4x rate.
+    let mut fir = [0f32; 64];
+    let mut fsum = 0f32;
+    for (i, v) in fir.iter_mut().enumerate() {
+        let d = i as f32 - 31.5;
+        let sinc = if d.abs() < 1e-6 { 0.25 }
+            else { (std::f32::consts::PI * d / 4.0).sin()
+                   / (std::f32::consts::PI * d) };
+        let win = 0.5 + 0.5 * (std::f32::consts::PI * d / 32.0).cos();
+        *v = sinc * win;
+        fsum += *v;
+    }
+    for v in &mut fir { *v /= fsum; }
+    // Interp kernel (same as true-peak kernel).
+    let mut kern = [[0f32; 16]; 4];
+    for (pi, t) in [0.0f32, 0.25, 0.5, 0.75].iter().enumerate() {
+        let mut wsum = 0f32;
+        for i in 0..16 {
+            let d = (7.0 + t) - i as f32;
+            let sinc = if d.abs() < 1e-6 { 1.0 }
+                else { (std::f32::consts::PI * d).sin()
+                       / (std::f32::consts::PI * d) };
+            let win = 0.5 + 0.5 * (std::f32::consts::PI * d / 8.0).cos();
+            kern[pi][i] = sinc * win;
+            wsum += sinc * win;
+        }
+        for v in &mut kern[pi] { *v /= wsum; }
+    }
+    let mut out = vec![0f32; samples.len()];
+    for c in 0..ch {
+        // 4x stream, soft clipped.
+        let mut up = vec![0f32; frames * 4];
+        for i in 0..frames {
+            for pi in 0..4 {
+                let mut acc = 0f32;
+                for k in 0..16 {
+                    let idx = i as isize + k as isize - 7;
+                    if idx >= 0 && (idx as usize) < frames {
+                        acc += samples[idx as usize * ch + c] * kern[pi][k];
+                    }
+                }
+                up[i * 4 + pi] = ceil * (acc / ceil).tanh();
+            }
+        }
+        // Decimate with FIR (only outputs we keep).
+        for i in 0..frames {
+            let center = i * 4 + 32;
+            let mut acc = 0f32;
+            for k in 0..64 {
+                let idx = center as isize + k as isize - 63;
+                if idx >= 0 && (idx as usize) < up.len() {
+                    acc += up[idx as usize] * fir[k];
+                }
+            }
+            out[i * ch + c] = acc.clamp(-ceil, ceil);
+        }
+    }
+    out
+}
+
+fn measure_samples(samples: &[f32], channels: usize, sr: u32, tp: bool)
+    -> (f32, f32) {
+    let mut loud = Loudness::new();
+    loud.prepare(sr as f32);
+    let ch = channels.max(1);
+    for i in 0..samples.len() / ch {
+        let l = samples[i * ch];
+        let r = if ch > 1 { samples[i * ch + 1] } else { 0.0 };
+        loud.process_tp([l, r], tp);
+    }
+    loud.finish();
+    (loud.integrated, loud.true_peak_db)
+}
+
+/// Export with optional soft clipping. When `soft_clip` and the
+/// plan was ceiling-limited, push extra gain into the clipper
+/// iteratively until LUFS hits `desired_lufs` (true peak stays
+/// <= ceiling; 0.3 dB margin for inter-sample overshoot).
+pub fn export_leveled(track: &Track, gain_db: f32, out_dir: &Path)
+    -> Result<PathBuf, String> {
+    Ok(export_leveled_ex(track, gain_db, gain_db, 0.0, false, out_dir)?.path)
+}
+
+pub fn export_leveled_ex(track: &Track, gain_db: f32, want_gain_db: f32,
+                         ceiling_db: f32, soft_clip: bool, out_dir: &Path)
+    -> Result<ExportInfo, String> {
     let d = decode(&track.path)?;
-    let lin = 10f32.powf(gain_db / 20.0);
-    let samples: Vec<f32> = d.samples.iter().map(|s| s * lin).collect();
+    let desired_lufs = track.lufs + want_gain_db;
+    let mut drive_db = 0.0f32;
+    let samples: Vec<f32> = if soft_clip && want_gain_db > gain_db + 0.01 {
+        let ceil = 10f32.powf((ceiling_db - 0.3) / 20.0);
+        let mut total_gain = want_gain_db;
+        let mut processed = Vec::new();
+        for _ in 0..5 {
+            let lin = 10f32.powf(total_gain / 20.0);
+            let gained: Vec<f32> = d.samples.iter().map(|s| s * lin).collect();
+            processed = soft_clip_oversampled(&gained, d.channels, ceil);
+            let (lufs, _) = measure_samples(&processed, d.channels,
+                                            d.sample_rate, false);
+            let delta = desired_lufs - lufs;
+            if delta.abs() < 0.05 { break; }
+            total_gain = (total_gain + delta).min(gain_db + 12.0);
+        }
+        drive_db = (total_gain - gain_db).max(0.0);
+        processed
+    } else {
+        let lin = 10f32.powf(gain_db / 20.0);
+        d.samples.iter().map(|s| s * lin).collect()
+    };
     std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     let stem = track.path.file_stem()
         .map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "track".into());
@@ -199,7 +318,9 @@ pub fn export_leveled(track: &Track, gain_db: f32, out_dir: &Path) -> Result<Pat
     }
     write_wav(&out, &samples, d.channels, d.sample_rate,
               d.bits_per_sample, &track.ext)?;
-    Ok(out)
+    let (achieved_lufs, true_peak_db) =
+        measure_samples(&samples, d.channels, d.sample_rate, true);
+    Ok(ExportInfo { path: out, drive_db, achieved_lufs, true_peak_db })
 }
 
 fn write_wav(path: &Path, samples: &[f32], channels: usize, sr: u32,
@@ -317,5 +438,50 @@ mod analyze_tests {
         let p = plan_gains(&t, Mode::Analyze, -14.0, -1.0);
         assert_eq!(p[0].gain_db, 0.0);
         assert!(!p[0].limited);
+    }
+}
+
+#[cfg(test)]
+mod soft_clip_tests {
+    use super::*;
+    #[test]
+    fn soft_clip_reaches_target_under_ceiling() {
+        // Peaky signal: quiet body + loud transients, so plain
+        // gain to target would breach the ceiling.
+        let dir = std::env::temp_dir().join("leveling-reality-sc-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("peaky.wav");
+        let spec = hound::WavSpec { channels: 2, sample_rate: 48000,
+            bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut w = hound::WavWriter::create(&src, spec).unwrap();
+        for i in 0..48000 * 4 {
+            let t = i as f32 / 48000.0;
+            let mut v = 0.08 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+            if i % 12000 < 60 { v += 0.9 * (1.0 - (i % 12000) as f32 / 60.0); }
+            let s = (v.clamp(-1.0, 1.0) * 32767.0) as i16;
+            w.write_sample(s).unwrap(); w.write_sample(s).unwrap();
+        }
+        w.finalize().unwrap();
+        let t = measure(&src).unwrap();
+        let target = -14.0f32; let ceiling = -1.0f32;
+        let plan = plan_gains(&[t.clone()], Mode::PerTrack, target, ceiling);
+        assert!(plan[0].limited, "must be ceiling-limited: lufs {} tp {}",
+            t.lufs, t.true_peak_db);
+        let want = target - t.lufs;
+        // OFF: old behavior, lands below target.
+        let off = export_leveled_ex(&t, plan[0].gain_db, want, ceiling,
+            false, &dir.join("off")).unwrap();
+        assert_eq!(off.drive_db, 0.0);
+        assert!(off.achieved_lufs < target - 0.3, "off {}", off.achieved_lufs);
+        // ON: reaches target, TP <= ceiling, no hard clip.
+        let on = export_leveled_ex(&t, plan[0].gain_db, want, ceiling,
+            true, &dir.join("on")).unwrap();
+        assert!(on.drive_db > 0.0);
+        assert!((on.achieved_lufs - target).abs() < 0.35,
+            "on lufs {}", on.achieved_lufs);
+        assert!(on.true_peak_db <= ceiling + 0.05, "tp {}", on.true_peak_db);
+        let d = decode(&on.path).unwrap();
+        let max = d.samples.iter().fold(0f32, |m, x| m.max(x.abs()));
+        assert!(max <= 10f32.powf(ceiling / 20.0) + 0.01, "max {max}");
     }
 }

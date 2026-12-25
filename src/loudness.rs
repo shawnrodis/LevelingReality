@@ -80,13 +80,38 @@ pub struct Loudness {
     pub true_peak_db: f32,
     true_peak_lin: f32,
     hist: [[f32; 16]; 2],
+    kernel: [[f32; 16]; 4],
+    kernel_abs_sum: f32,
 }
 
 impl Default for Loudness { fn default() -> Self { Self::new() } }
 
 impl Loudness {
+    fn make_kernel() -> [[f32; 16]; 4] {
+        // Precomputed once: recomputing sin/cos per tap/phase/
+        // sample was 128 trig calls/frame, ~11s per 200s track.
+        let mut k = [[0f32; 16]; 4];
+        for (pi, t) in [0.0f32, 0.25, 0.5, 0.75].iter().enumerate() {
+            let mut wsum = 0f32;
+            for i in 0..16 {
+                let d = (7.0 + t) - i as f32;
+                let sinc = if d.abs() < 1e-6 { 1.0 }
+                    else { (PI * d).sin() / (PI * d) };
+                let win = 0.5 + 0.5 * (PI * d / 8.0).cos();
+                k[pi][i] = sinc * win;
+                wsum += sinc * win;
+            }
+            for v in &mut k[pi] { *v /= wsum; }
+        }
+        k
+    }
     pub fn new() -> Self {
+        let kernel = Self::make_kernel();
+        let kernel_abs_sum = kernel.iter()
+            .map(|row| row.iter().map(|v| v.abs()).sum::<f32>())
+            .fold(0f32, f32::max);
         Self {
+            kernel, kernel_abs_sum,
             shelf: [Biquad::new(), Biquad::new()],
             hp: [Biquad::new(), Biquad::new()],
             blocks: VecDeque::new(), block_sum: 0.0, block_count: 0, block_len: 4800,
@@ -115,30 +140,27 @@ impl Loudness {
         for b in &mut self.shelf { b.reset(); }
         for b in &mut self.hp { b.reset(); }
     }
-    pub fn process(&mut self, frame: [f32; 2]) {
-        // True peak: 4x oversample with a 16-tap windowed-sinc
-        // interpolator (linear interp under-read HF peaks by
-        // ~2 dB at 8 kHz vs ffmpeg; verified 2026-12-25).
-        for ch in 0..2 {
+    pub fn process(&mut self, frame: [f32; 2]) { self.process_tp(frame, true); }
+    pub fn process_tp(&mut self, frame: [f32; 2], do_tp: bool) {
+        // True peak: 4x oversample, 16-tap windowed sinc with
+        // precomputed kernel. Skip interpolation when even the
+        // kernel's worst-case gain on this window cannot beat
+        // the current peak.
+        for ch in 0..if do_tp { 2 } else { 0 } {
             self.hist[ch].rotate_left(1);
             self.hist[ch][15] = frame[ch];
-            let h = &self.hist[ch];
-            // Interpolate between h[7] and h[8] (centered kernel).
-            for t in [0.0f32, 0.25, 0.5, 0.75] {
-                let (mut acc, mut wsum) = (0f32, 0f32);
-                for (i, &x) in h.iter().enumerate() {
-                    let d = (7.0 + t) - i as f32;
-                    let sinc = if d.abs() < 1e-6 { 1.0 }
-                        else { (PI * d).sin() / (PI * d) };
-                    let win = 0.5 + 0.5 * (PI * d / 8.0).cos();
-                    acc += x * sinc * win;
-                    wsum += sinc * win;
-                }
-                let v = (acc / wsum).abs();
+            let h = self.hist[ch];
+            let hmax = h.iter().fold(0f32, |m, x| m.max(x.abs()));
+            if hmax * self.kernel_abs_sum <= self.true_peak_lin {
+                continue;
+            }
+            for row in &self.kernel {
+                let mut acc = 0f32;
+                for i in 0..16 { acc += h[i] * row[i]; }
+                let v = acc.abs();
                 if v > self.true_peak_lin {
                     self.true_peak_lin = v;
-                    let db = 20.0 * (v + 1e-9).log10();
-                    if db > self.true_peak_db { self.true_peak_db = db; }
+                    self.true_peak_db = 20.0 * (v + 1e-9).log10();
                 }
             }
         }
