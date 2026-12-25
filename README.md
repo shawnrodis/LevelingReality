@@ -42,8 +42,8 @@ There's no playback in it on purpose.
   Vorbis) as WAV too, so nothing gets re-encoded lossy. The
   report notes the output format.
 - A `leveling-report.txt` lands with the exports: per-track LUFS
-  and true peak before/after (re-measured from the exported
-  files), gain applied, and the album spread before and after.
+  and true peak before/after, gain applied (and soft clip drive
+  when used), and the album spread before and after.
 
 ## Install
 
