@@ -9,7 +9,11 @@ There's no playback in it on purpose.
 
 **[Download the latest release](https://github.com/shawnrodis/LevelingReality/releases/latest)**
 
-![Leveling Reality main window](docs/screenshots/leveling-reality-main-v2.png)
+![Leveling Reality main window](docs/screenshots/leveling-reality-main-v3.png)
+
+![Tracks measured and leveled, with soft clip on](docs/screenshots/leveling-reality-tracks-v1.png)
+
+![Exporting, with progress and CPU usage](docs/screenshots/leveling-reality-exporting-v1.png)
 
 ## How it works
 
