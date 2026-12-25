@@ -54,9 +54,11 @@ Mac: open the DMG and drag Leveling Reality into Applications.
 Unsigned, so the first launch needs right-click, Open (or
 `xattr -dr com.apple.quarantine "/Applications/Leveling Reality.app"`).
 
-The app checks for updates when it opens. Settings has Check for
-updates, Reinstall / patch, screenshot capture (saves to
-Downloads), and a diagnostics log toggle with Copy log.
+The app checks for updates when it opens and installs them itself.
+If tracks are loaded or an export is running, it waits and shows
+an Update now button instead of interrupting. Settings also has
+Check for updates, Reinstall / patch, screenshot capture (saves
+to Downloads), and a diagnostics log toggle with Copy log.
 
 ## Donations
 
