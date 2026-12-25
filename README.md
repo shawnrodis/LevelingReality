@@ -9,6 +9,8 @@ There's no playback in it on purpose.
 
 **[Download the latest release](https://github.com/shawnrodis/LevelingReality/releases/latest)**
 
+![Leveling Reality main window](docs/screenshots/leveling-reality-main-v1.png)
+
 ## How it works
 
 - Drop tracks into the window (or use Add tracks). Supported
@@ -25,9 +27,13 @@ There's no playback in it on purpose.
 - Ceiling knob, -1.0 dBTP by default. If hitting the target would
   push a track's true peak past the ceiling, that track's gain is
   held back and flagged ceiling-limited instead of clipping.
-- Two modes: every track to the target, or album average to the
-  target, which shifts the whole album by one offset and keeps
-  the relative balance between tracks.
+- Three modes: every track to the target, album average to the
+  target (shifts the whole album by one offset and keeps the
+  relative balance between tracks), or analyze only, which just
+  reports each track's LUFS and true peak.
+- Optional soft clip: when a track is ceiling-limited, extra
+  gain is soft-clipped so it still reaches the target LUFS
+  without passing the ceiling. Off by default.
 - Export writes leveled copies to your Downloads folder by
   default (or a folder you pick; it remembers). Originals are
   never touched, and an existing file is never overwritten.

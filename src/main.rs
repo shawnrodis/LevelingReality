@@ -135,6 +135,11 @@ struct App {
     target_changed_at: f64,
     screenshot_pending: Option<&'static str>, // "main" then "settings"
     screenshot_main: Option<Arc<egui::ColorImage>>,
+    // Frames to let the Settings window finish its fade-in
+    // before capturing it. Capturing on the very next frame
+    // photographed it mid-fade: a ghosted transparent overlay
+    // over the main window (Shawn's capture, 2026-12-25).
+    screenshot_wait_frames: u32,
 }
 
 impl App {
@@ -185,7 +190,7 @@ impl App {
             mode: Mode::PerTrack, status: "Drop album tracks here, or add them below.".into(),
             busy: 0, progress: None, cpu_pct: 0.0, cpu_peak: 0.0, cpu_sum: 0.0, cpu_samples: 0, just_exported: false, soft_clip: false, export_dir, show_settings: false, tx, rx,
             update: None, update_status: String::new(),
-            target_changed_at: -10.0, screenshot_pending: None, screenshot_main: None,
+            target_changed_at: -10.0, screenshot_pending: None, screenshot_main: None, screenshot_wait_frames: 0,
         };
         // CPU sampler thread: app-process %, ~3x/sec, off UI.
         {
@@ -403,12 +408,12 @@ impl App {
                 self.screenshot_main = Some(img);
                 self.show_settings = true;
                 self.screenshot_pending = Some("settings");
-                let tx = self.tx.clone();
+                // Wait out the window fade-in (egui animates new
+                // windows in); capturing immediately gave a
+                // ghosted, transparent Settings overlay.
+                self.screenshot_wait_frames = 45;
+                diag::log("screenshot: main captured, waiting for settings fade-in");
                 ctx.request_repaint();
-                // Capture settings on the next frame so it is drawn.
-                ctx.request_screenshot(move |image| {
-                    let _ = tx.send(Msg::Screenshot(image));
-                });
             }
             Some("settings") => {
                 self.screenshot_pending = None;
@@ -817,6 +822,20 @@ impl eframe::App for App {
                     .unwrap_or_else(|| "?".into()),
                 self.export_dir.display()));
         }
+        // Settings capture: count down the fade-in wait, then
+        // capture a fully opaque, settled Settings window.
+        if self.screenshot_pending == Some("settings")
+            && self.screenshot_wait_frames > 0 {
+            self.screenshot_wait_frames -= 1;
+            ctx.request_repaint();
+            if self.screenshot_wait_frames == 0 {
+                diag::log("screenshot: capturing settings");
+                let tx = self.tx.clone();
+                ctx.request_screenshot(move |image| {
+                    let _ = tx.send(Msg::Screenshot(image));
+                });
+            }
+        }
         // Screenshot arm: settings closed for one frame, then capture.
         if self.screenshot_arm {
             self.screenshot_arm = false;
@@ -1181,6 +1200,15 @@ impl eframe::App for App {
                 .open(&mut open)
                 .resizable(false)
                 .default_width(460.0)
+                // Explicit opaque frame so Settings never renders
+                // as a translucent overlay (screenshot capture
+                // showed it ghosted over the main window).
+                .frame(egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(0x12, 0x1a, 0x2a))
+                    .stroke(egui::Stroke::new(1.0,
+                        egui::Color32::from_rgb(0x2a, 0x3a, 0x52)))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::same(12)))
                 .show(&ctx, |ui| {
                     ui.horizontal(|ui| {
                         if ui.button("Check for updates").clicked() {
