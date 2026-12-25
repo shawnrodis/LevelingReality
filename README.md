@@ -1,0 +1,61 @@
+<img src="assets/icon-readme.png" width="96" alt="Leveling Reality icon">
+
+# Leveling Reality
+
+Standalone app for Windows and Mac that evens out loudness across
+an album. Drop the tracks in, pick a target, export leveled
+copies. It lives outside the DAW and works on finished files.
+There's no playback in it on purpose.
+
+**[Download the latest release](https://github.com/shawnrodis/LevelingReality/releases/latest)**
+
+## How it works
+
+- Drop WAV, FLAC or MP3 tracks into the window (or use Add tracks).
+- Each track gets measured: integrated LUFS (BS.1770, same
+  measurement as Mastering Reality), true peak, length, and mono
+  correlation.
+- Target knob snaps to platform values: -19 Spotify Quiet,
+  -16 Apple Music, -15 Deezer, -14 Spotify / YouTube / Amazon /
+  Tidal (default), -11 Spotify Loud, -9 CD/club. Turning it
+  briefly shows the platform name.
+- Ceiling knob, -1.0 dBTP by default. If hitting the target would
+  push a track's true peak past the ceiling, that track's gain is
+  held back and flagged ceiling-limited instead of clipping.
+- Two modes: every track to the target, or album average to the
+  target, which shifts the whole album by one offset and keeps
+  the relative balance between tracks.
+- Export writes leveled copies to your Downloads folder by
+  default (or a folder you pick; it remembers). Originals are
+  never touched, and an existing file is never overwritten.
+  Exports are WAV at the source sample rate and bit depth.
+  FLAC comes out as lossless WAV, and MP3 as WAV too, so
+  nothing gets re-encoded lossy.
+- A `leveling-report.txt` lands with the exports: per-track LUFS
+  and true peak before/after (re-measured from the exported
+  files), gain applied, and the album spread before and after.
+
+## Install
+
+Windows: run the Setup exe. It's unsigned, so SmartScreen may
+warn the first time: More info, then Run anyway.
+
+Mac: open the DMG and drag Leveling Reality into Applications.
+Unsigned, so the first launch needs right-click, Open (or
+`xattr -dr com.apple.quarantine "/Applications/Leveling Reality.app"`).
+
+The app checks for updates when it opens. Settings has Check for
+updates, Reinstall / patch, screenshot capture (saves to
+Downloads), and a diagnostics log toggle with Copy log.
+
+## Donations
+
+Free and open source, and staying that way. Donations are optional,
+any amount, none expected.
+
+- **Venmo:** [@Shawn-Rodis](https://venmo.com/u/Shawn-Rodis)
+- **Cash App:** [$ShawnRodis](https://cash.app/$ShawnRodis)
+
+## License
+
+GPL-3.0. See [LICENSE](LICENSE).

@@ -1,0 +1,30 @@
+[package]
+name = "leveling_reality"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Leveling Reality - even out LUFS across album tracks"
+
+[lib]
+name = "leveling_reality"
+path = "src/lib.rs"
+
+[[bin]]
+name = "leveling_reality"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.37", features = ["wgpu"] }
+symphonia = { version = "0.5", features = ["mp3", "wav", "flac", "pcm"] }
+hound = "3.5"
+rfd = "0.15"
+ureq = { version = "2", features = ["json", "tls"] }
+serde_json = "1"
+png = "0.17"
+
+[build-dependencies]
+embed-resource = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,39 @@
+name: Build Windows
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tests
+        run: cargo test --lib
+      - name: Build
+        run: cargo build --release --bin leveling_reality
+      - name: Verify icon resource embedded
+        shell: pwsh
+        run: |
+          $bytes = [IO.File]::ReadAllBytes("target/release/leveling_reality.exe")
+          $text = [Text.Encoding]::ASCII.GetString($bytes)
+          if (-not $text.Contains(".rsrc")) { throw "No .rsrc section - icon not embedded" }
+          Write-Host "Icon resource verified"
+      - name: Stage
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force bundle | Out-Null
+          Copy-Item target/release/leveling_reality.exe bundle/LevelingReality.exe
+      - name: Install NSIS
+        run: choco install nsis -y --no-progress
+      - name: Build installer
+        shell: pwsh
+        run: '& "C:\Program Files (x86)\NSIS\makensis.exe" installer/installer.nsi'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: leveling-reality-windows
+          path: installer/LevelingReality-Setup-*.exe
+          if-no-files-found: error

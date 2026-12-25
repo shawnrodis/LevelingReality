@@ -1,0 +1,4 @@
+target/
+bundle/
+dist/
+installer/*.exe
