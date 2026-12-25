@@ -154,10 +154,28 @@ impl App {
         cc.egui_ctx.set_global_style(style);
         let (tx, rx) = std::sync::mpsc::channel();
         // Export folder: remembered choice, else real Downloads.
-        let export_dir = std::fs::read_to_string(diag::export_pref_path()).ok()
+        let (known_downloads, dl_source) = diag::downloads_dir_with_source();
+        diag::log(format!("downloads folder: {} (source: {dl_source})",
+            known_downloads.display()));
+        let remembered = std::fs::read_to_string(diag::export_pref_path()).ok()
             .map(|s| PathBuf::from(s.trim()))
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(diag::downloads_dir);
+            .filter(|p| p.is_dir());
+        let export_dir = match remembered {
+            // Migrate remembered old USERPROFILE\Downloads to the
+            // real (possibly redirected) Known Folder Downloads.
+            Some(p) if Some(&p) == diag::legacy_downloads_dir().as_ref()
+                && p != known_downloads => {
+                diag::log(format!(
+                    "export folder migrated {} -> {} (known folder)",
+                    p.display(), known_downloads.display()));
+                let _ = std::fs::create_dir_all(diag::app_dir());
+                let _ = std::fs::write(diag::export_pref_path(),
+                    known_downloads.to_string_lossy().as_bytes());
+                known_downloads
+            }
+            Some(p) => p,
+            None => known_downloads,
+        };
         let app = Self {
             tracks: Vec::new(), target: -14.0, ceiling: -1.0,
             target_raw: -14.0, ceiling_raw: -1.0,

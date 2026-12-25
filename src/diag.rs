@@ -10,10 +10,14 @@ pub fn app_dir() -> PathBuf {
     if let Ok(d) = std::env::var("LEVELING_REALITY_DIR") {
         if !d.trim().is_empty() { return PathBuf::from(d); }
     }
-    let docs = std::env::var("USERPROFILE")
-        .map(|p| PathBuf::from(p).join("Documents"))
-        .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join("Documents")))
-        .unwrap_or_else(|_| PathBuf::from("."));
+    // Known Folder Documents (may be redirected, e.g. OneDrive),
+    // not USERPROFILE\Documents.
+    let docs = dirs::document_dir()
+        .or_else(|| std::env::var("USERPROFILE")
+            .map(|p| PathBuf::from(p).join("Documents")).ok())
+        .or_else(|| std::env::var("HOME")
+            .map(|h| PathBuf::from(h).join("Documents")).ok())
+        .unwrap_or_else(|| PathBuf::from("."));
     docs.join("Leveling Reality")
 }
 pub fn log_path() -> PathBuf { app_dir().join("leveling-reality.log") }
@@ -55,14 +59,27 @@ pub fn read_log() -> String {
     std::fs::read_to_string(log_path()).unwrap_or_else(|_| "(no log yet)".into())
 }
 
-/// Real Downloads folder (Windows known folder via USERPROFILE,
-/// Mac ~/Downloads).
-pub fn downloads_dir() -> PathBuf {
+/// Real Downloads folder via the OS Known Folder API
+/// (SHGetKnownFolderPath FOLDERID_Downloads on Windows via
+/// `dirs`), so a relocated/OneDrive Downloads matches
+/// Explorer and the browser. USERPROFILE\Downloads was wrong
+/// when Downloads is redirected (Shawn, 2026-12-25).
+pub fn downloads_dir() -> PathBuf { downloads_dir_with_source().0 }
+pub fn downloads_dir_with_source() -> (PathBuf, &'static str) {
+    if let Some(d) = dirs::download_dir() {
+        return (d, "known-folder");
+    }
     if let Ok(p) = std::env::var("USERPROFILE") {
-        return PathBuf::from(p).join("Downloads");
+        return (PathBuf::from(p).join("Downloads"), "USERPROFILE fallback");
     }
     if let Ok(h) = std::env::var("HOME") {
-        return PathBuf::from(h).join("Downloads");
+        return (PathBuf::from(h).join("Downloads"), "HOME fallback");
     }
-    PathBuf::from(".")
+    (PathBuf::from("."), "cwd fallback")
+}
+/// Old (pre-fix) resolution, for migrating a remembered
+/// export folder that pointed at the wrong Downloads.
+pub fn legacy_downloads_dir() -> Option<PathBuf> {
+    std::env::var("USERPROFILE").ok()
+        .map(|p| PathBuf::from(p).join("Downloads"))
 }
