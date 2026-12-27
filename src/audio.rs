@@ -314,8 +314,39 @@ pub fn export_leveled(track: &Track, gain_db: f32, out_dir: &Path)
     Ok(export_leveled_ex(track, gain_db, gain_db, 0.0, false, out_dir)?.path)
 }
 
+/// Pick the export path for a track: `<stem> (leveled).wav`,
+/// with a numeric suffix when that name is taken. `reserved`
+/// holds paths already claimed by earlier tracks in the same
+/// batch. Parallel export reserves every path up front, in
+/// album order, so two tracks with the same file name from
+/// different folders can never race onto the same output
+/// file and overwrite each other.
+pub fn reserve_export_path(track: &Track, out_dir: &Path,
+                           reserved: &[PathBuf]) -> PathBuf {
+    let stem = track.path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "track".into());
+    let mut out = out_dir.join(format!("{stem} (leveled).wav"));
+    let mut n = 2;
+    while out.exists() || reserved.contains(&out) {
+        out = out_dir.join(format!("{stem} (leveled {n}).wav"));
+        n += 1;
+    }
+    out
+}
+
 pub fn export_leveled_ex(track: &Track, gain_db: f32, want_gain_db: f32,
                          ceiling_db: f32, soft_clip: bool, out_dir: &Path)
+    -> Result<ExportInfo, String> {
+    let out = reserve_export_path(track, out_dir, &[]);
+    export_leveled_to(track, gain_db, want_gain_db, ceiling_db,
+                      soft_clip, out_dir, &out)
+}
+
+/// Like [`export_leveled_ex`], but writes to a path already
+/// chosen by [`reserve_export_path`].
+pub fn export_leveled_to(track: &Track, gain_db: f32, want_gain_db: f32,
+                         ceiling_db: f32, soft_clip: bool, out_dir: &Path,
+                         out: &Path)
     -> Result<ExportInfo, String> {
     let d = decode(&track.path)
         .map_err(|e| format!("{}: re-decode for export failed: {e}", track.name))?;
@@ -347,20 +378,12 @@ pub fn export_leveled_ex(track: &Track, gain_db: f32, want_gain_db: f32,
         d.samples.iter().map(|s| s * lin).collect()
     };
     std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-    let stem = track.path.file_stem()
-        .map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "track".into());
-    let out_ext = "wav";
-    let mut out = out_dir.join(format!("{stem} (leveled).{out_ext}"));
-    let mut n = 2;
-    while out.exists() {
-        out = out_dir.join(format!("{stem} (leveled {n}).{out_ext}"));
-        n += 1;
-    }
-    write_wav(&out, &samples, d.channels, d.sample_rate,
+    write_wav(out, &samples, d.channels, d.sample_rate,
               d.bits_per_sample, &track.ext)?;
     let (achieved_lufs, true_peak_db) =
         measure_samples(&samples, d.channels, d.sample_rate, true);
-    Ok(ExportInfo { path: out, drive_db, achieved_lufs, true_peak_db })
+    Ok(ExportInfo { path: out.to_path_buf(), drive_db,
+                    achieved_lufs, true_peak_db })
 }
 
 fn write_wav(path: &Path, samples: &[f32], channels: usize, sr: u32,
@@ -525,5 +548,78 @@ mod soft_clip_tests {
         let d = decode(&on.path).unwrap();
         let max = d.samples.iter().fold(0f32, |m, x| m.max(x.abs()));
         assert!(max <= 10f32.powf(ceiling / 20.0) + 0.01, "max {max}");
+    }
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::*;
+
+    fn tone(dir: &Path, name: &str, amp_db: f32, secs: u32) -> PathBuf {
+        let _ = std::fs::create_dir_all(dir);
+        let src = dir.join(name);
+        let spec = hound::WavSpec { channels: 2, sample_rate: 48000,
+            bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut w = hound::WavWriter::create(&src, spec).unwrap();
+        let amp = 10f32.powf(amp_db / 20.0);
+        for i in 0..48000 * secs {
+            let v = amp * (2.0 * std::f32::consts::PI * 1000.0
+                * i as f32 / 48000.0).sin();
+            let s = (v * 32767.0) as i16;
+            w.write_sample(s).unwrap();
+            w.write_sample(s).unwrap();
+        }
+        w.finalize().unwrap();
+        src
+    }
+
+    #[test]
+    fn parallel_measure_matches_sequential_in_order() {
+        // Different lengths/levels so completion order differs
+        // from input order; results must not.
+        let dir = std::env::temp_dir().join("leveling-reality-par-test");
+        let paths: Vec<PathBuf> = [(-12.0f32, 1u32), (-24.0, 3),
+                                   (-18.0, 2), (-9.0, 1), (-30.0, 2)]
+            .iter().enumerate()
+            .map(|(i, (db, secs))| tone(&dir, &format!("t{i}.wav"), *db, *secs))
+            .collect();
+        let sequential: Vec<Track> =
+            paths.iter().map(|p| measure(p).unwrap()).collect();
+        let parallel = crate::parallel::map_ordered(&paths, 4,
+            |_, p| measure(p).unwrap());
+        for (seq, par) in sequential.iter().zip(&parallel) {
+            let par = par.as_ref().unwrap();
+            assert_eq!(seq.name, par.name);
+            assert_eq!(seq.lufs.to_bits(), par.lufs.to_bits());
+            assert_eq!(seq.true_peak_db.to_bits(),
+                       par.true_peak_db.to_bits());
+            assert_eq!(seq.duration_secs, par.duration_secs);
+        }
+    }
+
+    #[test]
+    fn reserve_export_path_never_collides() {
+        let dir = std::env::temp_dir().join("leveling-reality-reserve-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let mk = |p: &str| Track { path: p.into(),
+            name: "song.wav".into(), sample_rate: 48000, channels: 2,
+            bits_per_sample: Some(16), duration_secs: 1.0, lufs: -20.0,
+            true_peak_db: -8.0, mono_corr: 1.0, ext: "wav".into(),
+            skipped_packets: 0, decode_errors: 0, clipped_samples: 0,
+            nonfinite_samples: 0 };
+        // Same stem from two folders, reserved in album order.
+        let a = mk("/album-a/song.wav");
+        let b = mk("/album-b/song.wav");
+        let first = reserve_export_path(&a, &dir, &[]);
+        let second = reserve_export_path(&b, &dir, &[first.clone()]);
+        let third = reserve_export_path(&b, &dir, &[first.clone(), second.clone()]);
+        assert!(first.ends_with("song (leveled).wav"));
+        assert!(second.ends_with("song (leveled 2).wav"));
+        assert!(third.ends_with("song (leveled 3).wav"));
+        // An existing file on disk is skipped the same way.
+        std::fs::write(&first, b"x").unwrap();
+        let again = reserve_export_path(&a, &dir, &[]);
+        assert!(again.ends_with("song (leveled 2).wav"));
+        let _ = std::fs::remove_file(&first);
     }
 }

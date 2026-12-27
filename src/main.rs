@@ -5,7 +5,7 @@
 
 use eframe::egui;
 use leveling_reality::audio::{self, Mode, Plan, Track};
-use leveling_reality::{diag, updater};
+use leveling_reality::{diag, parallel, updater};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
@@ -94,7 +94,9 @@ fn fmt_clock(secs: f64) -> String {
 }
 
 enum Msg {
-    Measured(Result<(Track, u128, u128), String>),
+    // Sequence number keeps the track list in album order
+    // even though measuring finishes out of order.
+    Measured(u64, Result<(Track, u128, u128), String>),
     Exported(Result<Vec<String>, String>),
     ExportProgress(usize, usize, String, f64, f64), // done,total,current,audio_done,audio_total
     Cpu(f32), // app process CPU %, 100 = one core
@@ -105,6 +107,12 @@ enum Msg {
 
 struct App {
     tracks: Vec<Track>,
+    // Album-order sequence per track, parallel to `tracks`.
+    track_seqs: Vec<u64>,
+    next_track_seq: u64,
+    // Caps total tracks decoding/processing at once across
+    // overlapping measure batches and exports.
+    work_sem: Arc<parallel::Semaphore>,
     target: f32,
     ceiling: f32,
     // Raw (unsnapped) knob positions. BUG FIX 2026-12-25: the
@@ -211,7 +219,9 @@ impl App {
             None => known_downloads,
         };
         let app = Self {
-            tracks: Vec::new(), target: -14.0, ceiling: -1.0,
+            tracks: Vec::new(), track_seqs: Vec::new(), next_track_seq: 0,
+            work_sem: Arc::new(parallel::Semaphore::new(parallel::max_workers())),
+            target: -14.0, ceiling: -1.0,
             target_raw: -14.0, ceiling_raw: -1.0,
             gestures: [Gesture::default(), Gesture::default()],
             startup_logged: false, screenshot_arm: false,
@@ -258,7 +268,7 @@ impl App {
 
     fn add_paths(&mut self, paths: Vec<PathBuf>) {
         let total = paths.len();
-        let mut accepted = 0usize;
+        let mut accepted: Vec<PathBuf> = Vec::new();
         for p in paths {
             let ext = p.extension().and_then(|e| e.to_str())
                 .unwrap_or("").to_ascii_lowercase();
@@ -274,30 +284,52 @@ impl App {
                     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
                 continue;
             }
-            accepted += 1;
-            self.busy += 1;
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
+            accepted.push(p);
+        }
+        let n = accepted.len();
+        diag::log(format!("add_paths: {total} file(s) offered, {n} accepted"));
+        if n == 0 { return; }
+        // Bounded workers (was one thread per file, so a big
+        // album decoded everything at once and tracks landed
+        // in completion order). Sequence numbers are assigned
+        // in drop order; results are inserted by sequence, so
+        // the list and report keep album order.
+        let workers = parallel::worker_count(n);
+        let seq_base = self.next_track_seq;
+        self.next_track_seq += n as u64;
+        self.busy += n;
+        diag::log(format!(
+            "measure batch: {n} track(s), {workers} worker(s)"));
+        match &mut self.progress {
+            Some(pr) if pr.kind == "Measuring" => { pr.total += n; }
+            _ => { self.progress = Some(Progress::new("Measuring", n, 0.0));
+                   self.cpu_peak = 0.0; self.cpu_sum = 0.0; self.cpu_samples = 0; }
+        }
+        let tx = self.tx.clone();
+        let sem = self.work_sem.clone();
+        std::thread::spawn(move || {
+            parallel::run_bounded(n, workers, |i| {
+                let p = &accepted[i];
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                let _permit = sem.acquire();
                 let t0 = std::time::Instant::now();
-                let r = audio::decode(&p).map(|d| {
-                    let decode_ms = t0.elapsed().as_millis();
-                    let t1 = std::time::Instant::now();
-                    let track = audio::measure_decoded(&p, &d);
-                    (track, decode_ms, t1.elapsed().as_millis())
-                }).map_err(|e| format!("{name}: {e}"));
-                let _ = tx.send(Msg::Measured(r));
+                // A panicking decode must still report back,
+                // or busy never reaches zero and the deferred
+                // auto-update waits forever.
+                let r = std::panic::catch_unwind(
+                    std::panic::AssertUnwindSafe(|| {
+                        audio::decode(p).map(|d| {
+                            let decode_ms = t0.elapsed().as_millis();
+                            let t1 = std::time::Instant::now();
+                            let track = audio::measure_decoded(p, &d);
+                            (track, decode_ms, t1.elapsed().as_millis())
+                        }).map_err(|e| format!("{name}: {e}"))
+                    }))
+                    .unwrap_or_else(|_| Err(format!("{name}: measuring failed")));
+                let _ = tx.send(Msg::Measured(seq_base + i as u64, r));
             });
-        }
-        diag::log(format!("add_paths: {total} file(s) offered, {accepted} accepted"));
-        if accepted > 0 {
-            match &mut self.progress {
-                Some(pr) if pr.kind == "Measuring" => { pr.total += accepted; }
-                _ => { self.progress = Some(Progress::new("Measuring", accepted, 0.0));
-                       self.cpu_peak = 0.0; self.cpu_sum = 0.0; self.cpu_samples = 0; }
-            }
-        }
+        });
     }
 
     fn plans(&self) -> Vec<Plan> {
@@ -332,14 +364,16 @@ impl App {
         self.progress = Some(Progress::new("Exporting", tracks.len(),
             tracks.iter().map(|t| t.duration_secs).sum()));
         self.busy += 1;
-        diag::log(format!("export start: {} track(s), target {:.0} LUFS ({}), ceiling {:.1} dBTP, mode {:?}, soft_clip={}, ceiling_limited={} silent={}, folder {}",
-            tracks.len(), target, platform_label(target), ceiling, mode, soft_clip,
+        diag::log(format!("export start: {} track(s), {} worker(s), target {:.0} LUFS ({}), ceiling {:.1} dBTP, mode {:?}, soft_clip={}, ceiling_limited={} silent={}, folder {}",
+            tracks.len(), parallel::worker_count(tracks.len()),
+            target, platform_label(target), ceiling, mode, soft_clip,
             plans.iter().filter(|p| p.limited).count(),
             plans.iter().filter(|p| p.silent).count(), dir.display()));
         self.status = "Exporting leveled copies…".into();
         let tx = self.tx.clone();
+        let sem = self.work_sem.clone();
         std::thread::spawn(move || {
-            let r = export_all(&tracks, &plans, &dir, target, ceiling, mode, soft_clip, &tx);
+            let r = export_all(&tracks, &plans, &dir, target, ceiling, mode, soft_clip, &tx, &sem);
             let _ = tx.send(Msg::Exported(r));
         });
     }
@@ -347,7 +381,7 @@ impl App {
     fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Measured(r) => {
+                Msg::Measured(seq, r) => {
                     self.busy = self.busy.saturating_sub(1);
                     if let Ok((t, _, _)) = &r {
                         if let Some(pr) = &mut self.progress {
@@ -379,7 +413,13 @@ impl App {
                                     t.clipped_samples, t.nonfinite_samples));
                             }
                             self.status = format!("{} tracks loaded.", self.tracks.len() + 1);
-                            self.tracks.push(t);
+                            // Insert by album-order sequence:
+                            // measuring finishes out of order,
+                            // the list (and report) must not.
+                            let at = self.track_seqs
+                                .partition_point(|s| *s < seq);
+                            self.track_seqs.insert(at, seq);
+                            self.tracks.insert(at, t);
                         }
                         Err(e) => { self.status = e.clone(); diag::log(e); }
                     }
@@ -602,7 +642,8 @@ fn fmt_dur(secs: f64) -> String {
 
 fn export_all(tracks: &[Track], plans: &[Plan], dir: &PathBuf,
               target: f32, ceiling: f32, mode: Mode, soft_clip: bool,
-              tx: &Sender<Msg>) -> Result<Vec<String>, String> {
+              tx: &Sender<Msg>, sem: &parallel::Semaphore)
+    -> Result<Vec<String>, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let batch_t0 = std::time::Instant::now();
     let audio_total: f64 = tracks.iter().map(|t| t.duration_secs).sum();
@@ -617,55 +658,62 @@ fn export_all(tracks: &[Track], plans: &[Plan], dir: &PathBuf,
         Mode::AlbumAverage => offset,
         Mode::Analyze => 0.0,
     }).collect();
-    // Parallel across tracks (24 cores shouldn't sit idle).
+    // Reserve every output path up front, in album order:
+    // same-named tracks from different folders get their
+    // suffixes deterministically and can never race onto
+    // the same file and overwrite each other.
+    let mut reserved: Vec<PathBuf> = Vec::with_capacity(tracks.len());
+    for t in tracks {
+        let out = audio::reserve_export_path(t, dir, &reserved);
+        reserved.push(out);
+    }
+    // Bounded workers (was one thread per track, every track
+    // decoding at once). Results come back in album order,
+    // so the report and status lines are unchanged.
+    let workers = parallel::worker_count(tracks.len());
     let done = std::sync::atomic::AtomicUsize::new(0);
     let audio_done = std::sync::Mutex::new(0.0f64);
+    let indices: Vec<usize> = (0..tracks.len()).collect();
     let results: Vec<Result<(Track, Plan, Track, PathBuf, f32), String>> =
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = tracks.iter().zip(plans)
-                .zip(&want_gain).map(|((t, p), want)| {
-                let done = &done;
-                let audio_done = &audio_done;
-                scope.spawn(move || {
-                    let _ = tx.send(Msg::ExportProgress(
-                        done.load(std::sync::atomic::Ordering::Relaxed),
-                        tracks.len(), t.name.clone(),
-                        *audio_done.lock().unwrap(), audio_total));
-                    let t0 = std::time::Instant::now();
-                    let info = match audio::export_leveled_ex(
-                        t, p.gain_db, *want, ceiling, soft_clip, dir) {
-                        Ok(info) => info,
-                        Err(e) => {
-                            diag::error(format!("export failed {}: {e}", t.name));
-                            return Err(format!("{}: {e}", t.name));
-                        }
-                    };
-                    let write_ms = t0.elapsed().as_millis();
-                    let mut after = t.clone();
-                    after.lufs = info.achieved_lufs;
-                    after.true_peak_db = info.true_peak_db;
-                    let desired = t.lufs + want;
-                    diag::log(format!(
-                        "exported {} gain={:+.2}dB clamped={} soft_clip_drive={:+.2}dB write={}ms achieved {:.2} LUFS (delta vs desired {:+.2}) TP {:.2}",
-                        info.path.file_name().unwrap_or_default().to_string_lossy(),
-                        p.gain_db, p.limited, info.drive_db, write_ms,
-                        info.achieved_lufs, info.achieved_lufs - desired,
-                        info.true_peak_db));
-                    let mut ad = audio_done.lock().unwrap();
-                    *ad += t.duration_secs;
-                    let ad_now = *ad;
-                    drop(ad);
-                    let n = done.fetch_add(1,
-                        std::sync::atomic::Ordering::Relaxed) + 1;
-                    let _ = tx.send(Msg::ExportProgress(n, tracks.len(),
-                        t.name.clone(), ad_now, audio_total));
-                    Ok((t.clone(), *p, after, info.path, info.drive_db))
-                })
-            }).collect();
-            handles.into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| Err("export thread panicked".into())))
-                .collect()
-        });
+        parallel::map_ordered(&indices, workers, |_, &i| {
+            let (t, p, want) = (&tracks[i], &plans[i], want_gain[i]);
+            let _permit = sem.acquire();
+            let _ = tx.send(Msg::ExportProgress(
+                done.load(std::sync::atomic::Ordering::Relaxed),
+                tracks.len(), t.name.clone(),
+                *audio_done.lock().unwrap(), audio_total));
+            let t0 = std::time::Instant::now();
+            let info = match audio::export_leveled_to(
+                t, p.gain_db, want, ceiling, soft_clip, dir, &reserved[i]) {
+                Ok(info) => info,
+                Err(e) => {
+                    diag::error(format!("export failed {}: {e}", t.name));
+                    return Err(format!("{}: {e}", t.name));
+                }
+            };
+            let write_ms = t0.elapsed().as_millis();
+            let mut after = t.clone();
+            after.lufs = info.achieved_lufs;
+            after.true_peak_db = info.true_peak_db;
+            let desired = t.lufs + want;
+            diag::log(format!(
+                "exported {} gain={:+.2}dB clamped={} soft_clip_drive={:+.2}dB write={}ms achieved {:.2} LUFS (delta vs desired {:+.2}) TP {:.2}",
+                info.path.file_name().unwrap_or_default().to_string_lossy(),
+                p.gain_db, p.limited, info.drive_db, write_ms,
+                info.achieved_lufs, info.achieved_lufs - desired,
+                info.true_peak_db));
+            let mut ad = audio_done.lock().unwrap();
+            *ad += t.duration_secs;
+            let ad_now = *ad;
+            drop(ad);
+            let n = done.fetch_add(1,
+                std::sync::atomic::Ordering::Relaxed) + 1;
+            let _ = tx.send(Msg::ExportProgress(n, tracks.len(),
+                t.name.clone(), ad_now, audio_total));
+            Ok((t.clone(), *p, after, info.path, info.drive_db))
+        }).into_iter()
+        .map(|r| r.unwrap_or_else(|| Err("export thread panicked".into())))
+        .collect();
     let mut rows = Vec::new();
     let mut lines = Vec::new();
     for r in results {
@@ -682,8 +730,8 @@ fn export_all(tracks: &[Track], plans: &[Plan], dir: &PathBuf,
     let wall = batch_t0.elapsed().as_secs_f64();
     let audio_secs = audio_total;
     diag::log(format!(
-        "export batch done: {} track(s), ceiling_limited={} soft_clipped={} silent={}, {:.1} audio-min, wall {:.2}s, {:.1}x realtime, report {}",
-        rows.len(),
+        "export batch done: {} track(s), {} worker(s), ceiling_limited={} soft_clipped={} silent={}, {:.1} audio-min, wall {:.2}s, {:.1}x realtime, report {}",
+        rows.len(), workers,
         rows.iter().filter(|r| r.1.limited).count(),
         rows.iter().filter(|r| r.4 > 0.0).count(),
         rows.iter().filter(|r| r.1.silent).count(),
@@ -1285,6 +1333,7 @@ impl eframe::App for App {
                     if ui.button("Clear").clicked() {
                         diag::log(format!("cleared {} track(s)", self.tracks.len()));
                         self.tracks.clear();
+                        self.track_seqs.clear();
                         self.status = "Cleared.".into();
                     }
                     if ui.button("Reset").clicked() {
@@ -1371,6 +1420,7 @@ impl eframe::App for App {
                                 diag::log(format!("removed track {}",
                                     self.tracks[i].name));
                                 self.tracks.remove(i);
+                                self.track_seqs.remove(i);
                             }
                         });
                     });
