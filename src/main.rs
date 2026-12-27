@@ -153,11 +153,24 @@ struct App {
     diag_last_focused: Option<bool>,
     diag_pending_size: Option<(f32, f32, f64)>,
     diag_logged_size: (f32, f32),
+    gpu_info: String,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         diag::init();
+        diag::mark_session_start();
+        // GPU adapter from the wgpu render state (name/backend/
+        // type/driver) — the first question in any rendering
+        // or drag-lag report.
+        let gpu_info = cc.wgpu_render_state.as_ref()
+            .map(|rs| {
+                let info = rs.adapter.get_info();
+                format!("{} backend={:?} type={:?} driver={} {}",
+                    info.name, info.backend, info.device_type,
+                    info.driver, info.driver_info)
+            })
+            .unwrap_or_else(|| "not-exposed (no wgpu render state)".into());
         diag::log(format!("Leveling Reality {} build {} started, logging {}",
             updater::VERSION, diag::BUILD,
             if diag::enabled() { "on" } else { "off" }));
@@ -208,6 +221,7 @@ impl App {
             target_changed_at: -10.0, screenshot_pending: None, screenshot_main: None, screenshot_wait_frames: 0, settings_rect: None, screenshot_ppp: 1.0,
             diag_last_frame: 0.0, diag_last_scale: 0.0, diag_last_focused: None,
             diag_pending_size: None, diag_logged_size: (0.0, 0.0),
+            gpu_info,
         };
         // CPU sampler thread: app-process %, ~3x/sec, off UI.
         {
@@ -392,8 +406,9 @@ impl App {
                 }
                 Msg::UpdateCheck(r, force, check_ms) => match r {
                     Ok(Some(rel)) => {
-                        diag::log(format!("update check: latest v{}, current v{}, force={force}, {}ms",
-                            rel.version, updater::VERSION, check_ms));
+                        diag::log(format!("update check: latest v{}, current v{}, force={force}, {}ms, {}",
+                            rel.version, updater::VERSION, check_ms,
+                            diag::short_fingerprint(&rel.fingerprint)));
                         if force || updater::update_available(&rel) {
                             // Fleet standard (Homestead/Picket):
                             // detected update/patch installs
@@ -899,8 +914,12 @@ fn knob(ui: &mut egui::Ui, label: &str, raw: &mut f32, min: f32, max: f32,
 
 impl eframe::App for App {
     fn on_exit(&mut self) {
+        // Reason is window close unless an update install is
+        // in flight (that path closes the viewport itself).
         diag::log(format!(
-            "shutdown: {} track(s) loaded, busy={}", self.tracks.len(), self.busy));
+            "session end: reason={} duration={}s {} track(s) loaded, busy={}",
+            if self.update_installing { "update-install" } else { "window-close" },
+            diag::session_elapsed_secs(), self.tracks.len(), self.busy));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -968,9 +987,11 @@ impl eframe::App for App {
             self.startup_logged = true;
             let win = ctx.content_rect();
             diag::log(format!(
-                "startup: v{} os={} arch={} cpu_cores={} scale={:.2} native_scale={} zoom={:.2} window={:.0}x{:.0}pt monitor={} refresh=not-exposed-by-egui export_folder={}",
-                updater::VERSION, std::env::consts::OS, std::env::consts::ARCH,
+                "startup: v{} build={} os={} os_version={} arch={} cpu_cores={} gpu={} scale={:.2} native_scale={} zoom={:.2} window={:.0}x{:.0}pt monitor={} refresh=not-exposed-by-egui export_folder={}",
+                updater::VERSION, diag::BUILD, std::env::consts::OS,
+                diag::os_version(), std::env::consts::ARCH,
                 std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
+                self.gpu_info,
                 ctx.pixels_per_point(),
                 ctx.native_pixels_per_point().map(|v| format!("{v:.2}"))
                     .unwrap_or_else(|| "?".into()),

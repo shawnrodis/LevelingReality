@@ -30,7 +30,11 @@ pub fn check_latest() -> Result<Option<Release>, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let resp = ureq::get(&url)
         .set("User-Agent", "LevelingReality")
-        .call().map_err(|e| e.to_string())?;
+        .call().map_err(|e| match e {
+            ureq::Error::Status(code, _) =>
+                format!("update check HTTP {code}"),
+            other => format!("update check transport error: {other}"),
+        })?;
     let v: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
     let tag = v["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
     for a in v["assets"].as_array().cloned().unwrap_or_default() {
@@ -79,9 +83,12 @@ pub fn update_available(rel: &Release) -> bool {
         Ok(saved) => {
             let patch = saved.trim() != rel.fingerprint;
             crate::diag::log(if patch {
-                format!("update available: same-version patch v{} (asset fingerprint changed)", rel.version)
+                format!("update available: same-version patch v{} (asset fingerprint changed; latest {}, baseline {})",
+                    rel.version, crate::diag::short_fingerprint(&rel.fingerprint),
+                    crate::diag::short_fingerprint(saved.trim()))
             } else {
-                format!("update check: v{} fingerprint matches installed baseline", rel.version)
+                format!("update check: v{} fingerprint matches installed baseline ({})",
+                    rel.version, crate::diag::short_fingerprint(&rel.fingerprint))
             });
             patch
         }
@@ -89,8 +96,8 @@ pub fn update_available(rel: &Release) -> bool {
             let _ = std::fs::create_dir_all(crate::diag::app_dir());
             let _ = std::fs::write(&path, &rel.fingerprint);
             crate::diag::log(format!(
-                "update check: baselined v{} asset fingerprint (first check at this version)",
-                rel.version));
+                "update check: baselined v{} asset fingerprint (first check at this version; {})",
+                rel.version, crate::diag::short_fingerprint(&rel.fingerprint)));
             false
         }
     }
@@ -106,7 +113,9 @@ pub fn download_and_install(rel: &Release) -> Result<bool, String> {
     let mut bytes = Vec::new();
     use std::io::Read;
     resp.into_reader().take(rel.asset_size + 1)
-        .read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("download read failed [{}]: {e}",
+            crate::diag::io_error_code(&e)))?;
     if bytes.len() as u64 != rel.asset_size || bytes.is_empty() {
         return Err("Download failed (size mismatch)".into());
     }
@@ -115,9 +124,13 @@ pub fn download_and_install(rel: &Release) -> Result<bool, String> {
         return Err("Download failed (not an installer)".into());
     }
     let dir = std::env::temp_dir().join("leveling-reality-update");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("update staging dir failed [{}]: {e}",
+            crate::diag::io_error_code(&e)))?;
     let file: PathBuf = dir.join(&rel.asset_name);
-    std::fs::write(&file, &bytes).map_err(|e| e.to_string())?;
+    std::fs::write(&file, &bytes)
+        .map_err(|e| format!("update staging write failed [{}]: {e}",
+            crate::diag::io_error_code(&e)))?;
     // Remember fingerprint so the patched build baselines itself.
     let _ = std::fs::create_dir_all(crate::diag::app_dir());
     let _ = std::fs::write(crate::diag::fingerprint_path(), &rel.fingerprint);
