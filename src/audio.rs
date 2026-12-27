@@ -63,6 +63,9 @@ pub fn decode(path: &Path) -> Result<Decoded, String> {
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("decoder: {e}"))?;
     let mut samples: Vec<f32> = Vec::new();
+    // Reused across packets (was a fresh allocation per packet);
+    // regrown only if a packet needs more room.
+    let mut sample_buf: Option<symphonia::core::audio::SampleBuffer<f32>> = None;
     let (mut skipped_packets, mut decode_errors) = (0u64, 0u64);
     loop {
         let packet = match format.next_packet() {
@@ -73,7 +76,7 @@ pub fn decode(path: &Path) -> Result<Decoded, String> {
         };
         if packet.track_id() != track.id { skipped_packets += 1; continue; }
         match decoder.decode(&packet) {
-            Ok(buf) => append_f32(&buf, &mut samples),
+            Ok(buf) => append_f32(&buf, &mut samples, &mut sample_buf),
             Err(symphonia::core::errors::Error::DecodeError(_)) => {
                 decode_errors += 1; continue;
             }
@@ -85,16 +88,21 @@ pub fn decode(path: &Path) -> Result<Decoded, String> {
                  bits_per_sample: bits, skipped_packets, decode_errors })
 }
 
-fn append_f32(buf: &AudioBufferRef<'_>, out: &mut Vec<f32>) {
-    let ch = buf.spec().channels.count();
+fn append_f32(buf: &AudioBufferRef<'_>, out: &mut Vec<f32>,
+              scratch: &mut Option<symphonia::core::audio::SampleBuffer<f32>>) {
     let frames = buf.frames();
     if frames == 0 { return; } // vorbis emits empty packets; symphonia panics on them
     // Convert channel-planar (any sample format) to interleaved f32
-    // via symphonia's SampleBuffer.
-    let mut sb = symphonia::core::audio::SampleBuffer::<f32>::new(
-        frames as u64, *buf.spec());
+    // via symphonia's SampleBuffer, reusing the caller's buffer
+    // when it has room (copy_interleaved_ref only needs capacity
+    // for this packet's samples; the values are identical).
+    let needed = frames * buf.spec().channels.count();
+    let sb = match scratch {
+        Some(sb) if sb.capacity() >= needed => sb,
+        _ => scratch.insert(symphonia::core::audio::SampleBuffer::<f32>::new(
+            frames as u64, *buf.spec())),
+    };
     sb.copy_interleaved_ref(buf.clone());
-    let _ = ch;
     out.extend_from_slice(sb.samples());
 }
 
@@ -120,10 +128,15 @@ pub fn measure_decoded(path: &Path, d: &Decoded) -> Track {
         }
     }
     loud.finish();
-    let clipped_samples = d.samples.iter()
-        .filter(|s| s.is_finite() && s.abs() >= 0.999).count() as u64;
-    let nonfinite_samples = d.samples.iter()
-        .filter(|s| !s.is_finite()).count() as u64;
+    // One pass for both counts (was two full passes).
+    let (mut clipped_samples, mut nonfinite_samples) = (0u64, 0u64);
+    for s in &d.samples {
+        if s.is_finite() {
+            if s.abs() >= 0.999 { clipped_samples += 1; }
+        } else {
+            nonfinite_samples += 1;
+        }
+    }
     let mono_corr = if ch > 1 && sxx > 0.0 && syy > 0.0 {
         (sxy / (sxx.sqrt() * syy.sqrt())) as f32
     } else { 1.0 };

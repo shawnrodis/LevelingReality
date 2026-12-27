@@ -175,7 +175,10 @@ impl Loudness {
             let mean = self.block_sum / self.block_count as f64;
             self.blocks.push_back(mean);
             self.block_sum = 0.0; self.block_count = 0;
-            self.update_integrated();
+            // Integrated is only read after finish(), so it is
+            // computed there once instead of rescanning every
+            // stored block every 100 ms (O(n^2) on long tracks).
+            // Same final value.
         }
     }
     /// Flush a trailing partial block (short files / file end).
@@ -184,8 +187,8 @@ impl Loudness {
             let mean = self.block_sum / self.block_count as f64;
             self.blocks.push_back(mean);
             self.block_sum = 0.0; self.block_count = 0;
-            self.update_integrated();
         }
+        self.update_integrated();
     }
     fn lufs_of(mean_square: f64) -> f32 {
         if mean_square <= 0.0 { -70.0 } else { (-0.691 + 10.0 * mean_square.log10()) as f32 }
