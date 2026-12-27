@@ -23,6 +23,13 @@ pub struct Track {
     /// Mono correlation +1 (identical) .. -1 (out of phase); mono = +1.
     pub mono_corr: f32,
     pub ext: String,
+    /// Decode health: packets skipped / decode errors seen
+    /// while importing (partial/corrupt files still measure).
+    pub skipped_packets: u64,
+    pub decode_errors: u64,
+    /// Samples at/over 0.999 full scale, and non-finite samples.
+    pub clipped_samples: u64,
+    pub nonfinite_samples: u64,
 }
 
 pub struct Decoded {
@@ -30,6 +37,8 @@ pub struct Decoded {
     pub sample_rate: u32,
     pub channels: usize,
     pub bits_per_sample: Option<u32>,
+    pub skipped_packets: u64,
+    pub decode_errors: u64,
 }
 
 pub fn decode(path: &Path) -> Result<Decoded, String> {
@@ -54,22 +63,26 @@ pub fn decode(path: &Path) -> Result<Decoded, String> {
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("decoder: {e}"))?;
     let mut samples: Vec<f32> = Vec::new();
+    let (mut skipped_packets, mut decode_errors) = (0u64, 0u64);
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(symphonia::core::errors::Error::IoError(ref e))
                 if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(_) => break,
+            Err(_) => { skipped_packets += 1; break; }
         };
-        if packet.track_id() != track.id { continue; }
+        if packet.track_id() != track.id { skipped_packets += 1; continue; }
         match decoder.decode(&packet) {
             Ok(buf) => append_f32(&buf, &mut samples),
-            Err(symphonia::core::errors::Error::DecodeError(_)) => continue,
-            Err(_) => break,
+            Err(symphonia::core::errors::Error::DecodeError(_)) => {
+                decode_errors += 1; continue;
+            }
+            Err(_) => { decode_errors += 1; break; }
         }
     }
     if samples.is_empty() { return Err("no audio decoded".into()); }
-    Ok(Decoded { samples, sample_rate, channels: channels.max(1), bits_per_sample: bits })
+    Ok(Decoded { samples, sample_rate, channels: channels.max(1),
+                 bits_per_sample: bits, skipped_packets, decode_errors })
 }
 
 fn append_f32(buf: &AudioBufferRef<'_>, out: &mut Vec<f32>) {
@@ -107,6 +120,10 @@ pub fn measure_decoded(path: &Path, d: &Decoded) -> Track {
         }
     }
     loud.finish();
+    let clipped_samples = d.samples.iter()
+        .filter(|s| s.is_finite() && s.abs() >= 0.999).count() as u64;
+    let nonfinite_samples = d.samples.iter()
+        .filter(|s| !s.is_finite()).count() as u64;
     let mono_corr = if ch > 1 && sxx > 0.0 && syy > 0.0 {
         (sxy / (sxx.sqrt() * syy.sqrt())) as f32
     } else { 1.0 };
@@ -123,6 +140,10 @@ pub fn measure_decoded(path: &Path, d: &Decoded) -> Track {
         mono_corr,
         ext: path.extension().and_then(|e| e.to_str()).unwrap_or("")
             .to_ascii_lowercase(),
+        skipped_packets: d.skipped_packets,
+        decode_errors: d.decode_errors,
+        clipped_samples,
+        nonfinite_samples,
     }
 }
 
@@ -283,7 +304,13 @@ pub fn export_leveled(track: &Track, gain_db: f32, out_dir: &Path)
 pub fn export_leveled_ex(track: &Track, gain_db: f32, want_gain_db: f32,
                          ceiling_db: f32, soft_clip: bool, out_dir: &Path)
     -> Result<ExportInfo, String> {
-    let d = decode(&track.path)?;
+    let d = decode(&track.path)
+        .map_err(|e| format!("{}: re-decode for export failed: {e}", track.name))?;
+    if d.skipped_packets > 0 || d.decode_errors > 0 {
+        crate::diag::log(format!(
+            "export re-decode {}: {} skipped packet(s), {} decode error(s)",
+            track.name, d.skipped_packets, d.decode_errors));
+    }
     let desired_lufs = track.lufs + want_gain_db;
     let mut drive_db = 0.0f32;
     let samples: Vec<f32> = if soft_clip && want_gain_db > gain_db + 0.01 {
@@ -359,7 +386,8 @@ mod tests {
     fn track(lufs: f32, tp: f32) -> Track {
         Track { path: "x.wav".into(), name: "x.wav".into(), sample_rate: 48000,
             channels: 2, bits_per_sample: Some(16), duration_secs: 1.0,
-            lufs, true_peak_db: tp, mono_corr: 1.0, ext: "wav".into() }
+            lufs, true_peak_db: tp, mono_corr: 1.0, ext: "wav".into(),
+            skipped_packets: 0, decode_errors: 0, clipped_samples: 0, nonfinite_samples: 0 }
     }
 
     #[test]
@@ -434,7 +462,8 @@ mod analyze_tests {
         let t = vec![Track { path: "x.wav".into(), name: "x.wav".into(),
             sample_rate: 48000, channels: 2, bits_per_sample: Some(16),
             duration_secs: 1.0, lufs: -20.0, true_peak_db: -0.5,
-            mono_corr: 1.0, ext: "wav".into() }];
+            mono_corr: 1.0, ext: "wav".into(), skipped_packets: 0,
+            decode_errors: 0, clipped_samples: 0, nonfinite_samples: 0 }];
         let p = plan_gains(&t, Mode::Analyze, -14.0, -1.0);
         assert_eq!(p[0].gain_db, 0.0);
         assert!(!p[0].limited);

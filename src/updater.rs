@@ -62,15 +62,35 @@ fn version_tuple(v: &str) -> (u64, u64, u64) {
 pub fn update_available(rel: &Release) -> bool {
     let cur = version_tuple(VERSION);
     let new = version_tuple(&rel.version);
-    if new > cur { return true; }
-    if new < cur { return false; }
+    if new > cur {
+        crate::diag::log(format!(
+            "update available: v{} is newer than v{VERSION}", rel.version));
+        return true;
+    }
+    if new < cur {
+        crate::diag::log(format!(
+            "update check: latest v{} is older than v{VERSION}, ignoring",
+            rel.version));
+        return false;
+    }
     // Same version: patch if fingerprint differs from baseline.
     let path = crate::diag::fingerprint_path();
     match std::fs::read_to_string(&path) {
-        Ok(saved) => saved.trim() != rel.fingerprint,
+        Ok(saved) => {
+            let patch = saved.trim() != rel.fingerprint;
+            crate::diag::log(if patch {
+                format!("update available: same-version patch v{} (asset fingerprint changed)", rel.version)
+            } else {
+                format!("update check: v{} fingerprint matches installed baseline", rel.version)
+            });
+            patch
+        }
         Err(_) => {
             let _ = std::fs::create_dir_all(crate::diag::app_dir());
             let _ = std::fs::write(&path, &rel.fingerprint);
+            crate::diag::log(format!(
+                "update check: baselined v{} asset fingerprint (first check at this version)",
+                rel.version));
             false
         }
     }
@@ -101,7 +121,7 @@ pub fn download_and_install(rel: &Release) -> Result<bool, String> {
     // Remember fingerprint so the patched build baselines itself.
     let _ = std::fs::create_dir_all(crate::diag::app_dir());
     let _ = std::fs::write(crate::diag::fingerprint_path(), &rel.fingerprint);
-    crate::diag::log(format!("update downloaded {} ({} bytes)", rel.asset_name, bytes.len()));
+    crate::diag::log(format!("update downloaded and size-verified {} ({} bytes)", rel.asset_name, bytes.len()));
     #[cfg(target_os = "windows")]
     {
         // Delayed silent install after exit; relaunch after.

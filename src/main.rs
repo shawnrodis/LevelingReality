@@ -98,7 +98,7 @@ enum Msg {
     Exported(Result<Vec<String>, String>),
     ExportProgress(usize, usize, String, f64, f64), // done,total,current,audio_done,audio_total
     Cpu(f32), // app process CPU %, 100 = one core
-    UpdateCheck(Result<Option<updater::Release>, String>, bool), // force offer
+    UpdateCheck(Result<Option<updater::Release>, String>, bool, u128), // force offer, check ms
     Installed(Result<bool, String>),
     Screenshot(Arc<egui::ColorImage>),
 }
@@ -147,12 +147,20 @@ struct App {
     // instead of stitching the whole window a second time.
     settings_rect: Option<egui::Rect>,
     screenshot_ppp: f32,
+    // Diagnostics state-change watcher (scale/focus/resize/wake).
+    diag_last_frame: f64,
+    diag_last_scale: f32,
+    diag_last_focused: Option<bool>,
+    diag_pending_size: Option<(f32, f32, f64)>,
+    diag_logged_size: (f32, f32),
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         diag::init();
-        diag::log(format!("Leveling Reality {} started", updater::VERSION));
+        diag::log(format!("Leveling Reality {} build {} started, logging {}",
+            updater::VERSION, diag::BUILD,
+            if diag::enabled() { "on" } else { "off" }));
         let mut style = (*cc.egui_ctx.global_style()).clone();
         style.visuals = egui::Visuals::dark();
         // Mastering Reality Normal theme: OLED near-black,
@@ -198,6 +206,8 @@ impl App {
             busy: 0, progress: None, cpu_pct: 0.0, cpu_peak: 0.0, cpu_sum: 0.0, cpu_samples: 0, just_exported: false, soft_clip: false, export_dir, show_settings: false, tx, rx,
             update: None, update_status: String::new(), update_installing: false, update_deferred: false,
             target_changed_at: -10.0, screenshot_pending: None, screenshot_main: None, screenshot_wait_frames: 0, settings_rect: None, screenshot_ppp: 1.0,
+            diag_last_frame: 0.0, diag_last_scale: 0.0, diag_last_focused: None,
+            diag_pending_size: None, diag_logged_size: (0.0, 0.0),
         };
         // CPU sampler thread: app-process %, ~3x/sec, off UI.
         {
@@ -223,9 +233,12 @@ impl App {
     }
 
     fn spawn_update_check(&self, force: bool) {
+        diag::log(format!("update check started (force={force})"));
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::UpdateCheck(updater::check_latest(), force));
+            let t0 = std::time::Instant::now();
+            let r = updater::check_latest();
+            let _ = tx.send(Msg::UpdateCheck(r, force, t0.elapsed().as_millis()));
         });
     }
 
@@ -305,8 +318,10 @@ impl App {
         self.progress = Some(Progress::new("Exporting", tracks.len(),
             tracks.iter().map(|t| t.duration_secs).sum()));
         self.busy += 1;
-        diag::log(format!("export start: {} track(s), target {:.0} LUFS ({}), ceiling {:.1} dBTP, mode {:?}, soft_clip={}, folder {}",
-            tracks.len(), target, platform_label(target), ceiling, mode, soft_clip, dir.display()));
+        diag::log(format!("export start: {} track(s), target {:.0} LUFS ({}), ceiling {:.1} dBTP, mode {:?}, soft_clip={}, ceiling_limited={} silent={}, folder {}",
+            tracks.len(), target, platform_label(target), ceiling, mode, soft_clip,
+            plans.iter().filter(|p| p.limited).count(),
+            plans.iter().filter(|p| p.silent).count(), dir.display()));
         self.status = "Exporting leveled copies…".into();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -342,6 +357,13 @@ impl App {
                                     .unwrap_or_else(|| "-".into()),
                                 t.channels, t.duration_secs, decode_ms,
                                 measure_ms, t.lufs, t.true_peak_db, t.mono_corr));
+                            if t.skipped_packets > 0 || t.decode_errors > 0
+                                || t.clipped_samples > 0 || t.nonfinite_samples > 0 {
+                                diag::log(format!(
+                                    "decode health {}: {} skipped packet(s), {} decode error(s), {} clipped sample(s), {} non-finite sample(s)",
+                                    t.name, t.skipped_packets, t.decode_errors,
+                                    t.clipped_samples, t.nonfinite_samples));
+                            }
                             self.status = format!("{} tracks loaded.", self.tracks.len() + 1);
                             self.tracks.push(t);
                         }
@@ -368,10 +390,10 @@ impl App {
                         Err(e) => { self.status = format!("Export failed: {e}"); diag::log(&self.status); }
                     }
                 }
-                Msg::UpdateCheck(r, force) => match r {
+                Msg::UpdateCheck(r, force, check_ms) => match r {
                     Ok(Some(rel)) => {
-                        diag::log(format!("update check: latest v{}, current v{}, force={force}",
-                            rel.version, updater::VERSION));
+                        diag::log(format!("update check: latest v{}, current v{}, force={force}, {}ms",
+                            rel.version, updater::VERSION, check_ms));
                         if force || updater::update_available(&rel) {
                             // Fleet standard (Homestead/Picket):
                             // detected update/patch installs
@@ -400,12 +422,12 @@ impl App {
                         }
                     }
                     Ok(None) => {
-                        diag::log("update check: no release found");
+                        diag::log(format!("update check: no release found, {check_ms}ms"));
                         self.update_status = "You're up to date.".into();
                     }
                     Err(e) => {
                         self.update_status = format!("Update check failed: {e}");
-                        diag::log(&self.update_status);
+                        diag::error(format!("{} ({check_ms}ms)", self.update_status));
                     }
                 },
                 Msg::Cpu(pct) => {
@@ -425,8 +447,11 @@ impl App {
                             self.update_status = "Update downloaded — installing and restarting…".into();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                        Ok(false) => self.update_status =
-                            "Downloaded. Drag the app into Applications to finish.".into(),
+                        Ok(false) => {
+                            diag::log("auto-update: installer image downloaded and opened; drag into Applications to finish");
+                            self.update_status =
+                                "Downloaded. Drag the app into Applications to finish.".into();
+                        }
                         Err(e) => {
                             // Failure reported, app stays open;
                             // manual retry via banner/Reinstall.
@@ -481,8 +506,14 @@ impl App {
                     };
                     match save_png(&tall, &diag::downloads_dir()
                         .join("leveling-reality-screenshot.png")) {
-                        Ok(p) => self.status = format!("Screenshot saved: {}", p.display()),
-                        Err(e) => self.status = format!("Screenshot failed: {e}"),
+                        Ok(p) => {
+                            diag::log("screenshot: saved leveling-reality-screenshot.png to Downloads");
+                            self.status = format!("Screenshot saved: {}", p.display());
+                        }
+                        Err(e) => {
+                            diag::error(format!("screenshot save failed: {e}"));
+                            self.status = format!("Screenshot failed: {e}");
+                        }
                     }
                 }
             }
@@ -586,8 +617,14 @@ fn export_all(tracks: &[Track], plans: &[Plan], dir: &PathBuf,
                         tracks.len(), t.name.clone(),
                         *audio_done.lock().unwrap(), audio_total));
                     let t0 = std::time::Instant::now();
-                    let info = audio::export_leveled_ex(
-                        t, p.gain_db, *want, ceiling, soft_clip, dir)?;
+                    let info = match audio::export_leveled_ex(
+                        t, p.gain_db, *want, ceiling, soft_clip, dir) {
+                        Ok(info) => info,
+                        Err(e) => {
+                            diag::error(format!("export failed {}: {e}", t.name));
+                            return Err(format!("{}: {e}", t.name));
+                        }
+                    };
                     let write_ms = t0.elapsed().as_millis();
                     let mut after = t.clone();
                     after.lufs = info.achieved_lufs;
@@ -630,8 +667,12 @@ fn export_all(tracks: &[Track], plans: &[Plan], dir: &PathBuf,
     let wall = batch_t0.elapsed().as_secs_f64();
     let audio_secs = audio_total;
     diag::log(format!(
-        "export batch done: {} track(s), {:.1} audio-min, wall {:.2}s, {:.1}x realtime, report {}",
-        rows.len(), audio_secs / 60.0, wall,
+        "export batch done: {} track(s), ceiling_limited={} soft_clipped={} silent={}, {:.1} audio-min, wall {:.2}s, {:.1}x realtime, report {}",
+        rows.len(),
+        rows.iter().filter(|r| r.1.limited).count(),
+        rows.iter().filter(|r| r.4 > 0.0).count(),
+        rows.iter().filter(|r| r.1.silent).count(),
+        audio_secs / 60.0, wall,
         if wall > 0.0 { audio_secs / wall } else { 0.0 },
         report.display()));
     lines.push(format!("Report: {}", report.display()));
@@ -857,9 +898,62 @@ fn knob(ui: &mut egui::Ui, label: &str, raw: &mut f32, min: f32, max: f32,
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self) {
+        diag::log(format!(
+            "shutdown: {} track(s) loaded, busy={}", self.tracks.len(), self.busy));
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
+        // Diagnostics state changes only (no per-frame logging):
+        // wake/stall frame gaps, DPI scale, focus, settled resize.
+        {
+            let now = ctx.input(|i| i.time);
+            if self.diag_last_frame > 0.0 && now - self.diag_last_frame > 5.0 {
+                diag::log(format!(
+                    "frame gap {:.1}s (sleep/wake or stall)", now - self.diag_last_frame));
+            }
+            self.diag_last_frame = now;
+            let scale = ctx.pixels_per_point();
+            if self.diag_last_scale > 0.0 && (scale - self.diag_last_scale).abs() > 0.01 {
+                let win = ctx.content_rect();
+                diag::log(format!(
+                    "display scale {:.2} -> {:.2}, window {:.0}x{:.0}pt",
+                    self.diag_last_scale, scale, win.width(), win.height()));
+            }
+            if scale > 0.0 { self.diag_last_scale = scale; }
+            let focused = ctx.input(|i| i.viewport().focused);
+            if focused.is_some() && self.diag_last_focused.is_some()
+                && focused != self.diag_last_focused {
+                diag::log(format!("window focus {}",
+                    if focused == Some(true) { "gained" } else { "lost" }));
+            }
+            if focused.is_some() { self.diag_last_focused = focused; }
+            let win = ctx.content_rect();
+            let size = (win.width(), win.height());
+            if self.diag_logged_size == (0.0, 0.0) {
+                self.diag_logged_size = size;
+            } else if (size.0 - self.diag_logged_size.0).abs() > 2.0
+                || (size.1 - self.diag_logged_size.1).abs() > 2.0 {
+                match self.diag_pending_size {
+                    Some((pw, ph, since))
+                        if (pw - size.0).abs() <= 2.0 && (ph - size.1).abs() <= 2.0 => {
+                        if now - since >= 1.0 {
+                            diag::log(format!(
+                                "window resized {:.0}x{:.0}pt -> {:.0}x{:.0}pt (scale {:.2})",
+                                self.diag_logged_size.0, self.diag_logged_size.1,
+                                size.0, size.1, scale));
+                            self.diag_logged_size = size;
+                            self.diag_pending_size = None;
+                        }
+                    }
+                    _ => self.diag_pending_size = Some((size.0, size.1, now)),
+                }
+            } else {
+                self.diag_pending_size = None;
+            }
+        }
 
         // Drag and drop
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter()
@@ -1017,6 +1111,8 @@ impl eframe::App for App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Settings").clicked() {
                         self.show_settings = !self.show_settings;
+                        diag::log(format!("settings {}",
+                            if self.show_settings { "opened" } else { "closed" }));
                     }
                 });
             });
@@ -1307,7 +1403,10 @@ impl eframe::App for App {
                     }
                     ui.horizontal(|ui| {
                         if ui.button("Copy log").clicked() {
-                            ctx.copy_text(diag::read_log());
+                            let text = diag::read_log();
+                            let lines = text.lines().count();
+                            ctx.copy_text(text);
+                            diag::log(format!("log copied to clipboard ({lines} lines)"));
                             self.status = "Log copied.".into();
                         }
                         ui.label(egui::RichText::new(diag::log_path().display().to_string())
@@ -1378,6 +1477,9 @@ fn save_png(img: &egui::ColorImage, path: &PathBuf) -> Result<PathBuf, String> {
 }
 
 fn main() -> eframe::Result<()> {
+    // Crash hook first, so even a startup panic leaves a
+    // report in Downloads.
+    diag::init();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Leveling Reality")
         .with_inner_size([1020.0, 740.0])
