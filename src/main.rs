@@ -1409,6 +1409,16 @@ impl eframe::App for App {
                             diag::log(format!("log copied to clipboard ({lines} lines)"));
                             self.status = "Log copied.".into();
                         }
+                        if ui.button("Send log").clicked() {
+                            // Opens a prefilled GitHub issue in
+                            // the browser; nothing is sent until
+                            // the user reviews and submits it.
+                            match diag::send_log() {
+                                Ok(()) => self.status =
+                                    "Opened a prefilled GitHub issue — review the log there, then submit.".into(),
+                                Err(e) => self.status = e,
+                            }
+                        }
                         ui.label(egui::RichText::new(diag::log_path().display().to_string())
                             .color(MUTED).size(11.0));
                     });

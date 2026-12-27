@@ -65,7 +65,7 @@ The app checks for updates when it opens and installs them itself.
 If tracks are loaded or an export is running, it waits and shows
 an Update now button instead of interrupting. Settings also has
 Check for updates, Reinstall / patch, screenshot capture (saves
-to Downloads), and a diagnostics log toggle with Copy log. The
+to Downloads), and a diagnostics log toggle with Copy log and Send log. Send log opens a prefilled GitHub issue in your browser with the recent log (paths/usernames redacted, truncated to fit) — review and edit it there; nothing is sent until you submit. The
 log (on by default) records startup/build, import/decode health,
 measure/export progress and results, and update events. If the
 app crashes, a timestamped `LevelingReality-crash-….log` report
