@@ -2,6 +2,15 @@
 //! (no throttle), banner when a newer version or same-version
 //! patch (asset fingerprint change) is found. Install verifies
 //! size and, on Windows, the MZ header; failure installs nothing.
+//! A failed install backs that exact asset fingerprint off for
+//! 24h (update-backoff.txt: fingerprint + expiry, same pattern
+//! as Mastering Reality) so auto-install cannot loop every
+//! opening; a new fingerprint is never blocked, success clears
+//! the backoff, and Reinstall / patch or Update now bypasses it.
+//! The fingerprint baseline is only promoted after a successful
+//! install (pending-fingerprint.txt until then), so a failed
+//! install is offered again after the backoff instead of being
+//! baselined away permanently.
 
 use std::path::PathBuf;
 
@@ -60,6 +69,98 @@ fn version_tuple(v: &str) -> (u64, u64, u64) {
     (p.next().unwrap_or(0), p.next().unwrap_or(0), p.next().unwrap_or(0))
 }
 
+/// Failed-install backoff: at most a day, per fingerprint.
+pub const BACKOFF_SECS: u64 = 24 * 60 * 60;
+
+fn backoff_path() -> PathBuf {
+    crate::diag::app_dir().join("update-backoff.txt")
+}
+fn pending_path() -> PathBuf {
+    crate::diag::app_dir().join("pending-fingerprint.txt")
+}
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Expiry from backoff file text (`fingerprint\nuntil_unix`)
+/// when it blocks `fingerprint` at `now`. A different (new)
+/// fingerprint, an expired entry, or a malformed file never
+/// blocks. Pure.
+pub fn parse_backoff(text: &str, fingerprint: &str, now: u64)
+    -> Option<u64>
+{
+    let mut lines = text.lines();
+    if lines.next()?.trim() != fingerprint { return None; }
+    let until: u64 = lines.next()?.trim().parse().ok()?;
+    (until > now).then_some(until)
+}
+
+/// Some(expiry) while auto-install of this exact asset is
+/// backed off after a failed attempt.
+pub fn backoff_until(rel: &Release) -> Option<u64> {
+    let text = std::fs::read_to_string(backoff_path()).ok()?;
+    parse_backoff(&text, &rel.fingerprint, now_secs())
+}
+
+pub fn record_backoff(fingerprint: &str) {
+    let until = now_secs() + BACKOFF_SECS;
+    let _ = std::fs::create_dir_all(crate::diag::app_dir());
+    let _ = std::fs::write(backoff_path(),
+        format!("{fingerprint}\n{until}\n"));
+    crate::diag::log(format!(
+        "auto-update: failed install backed off 24h for {}          (until unix {until}); a new fingerprint or Reinstall          / patch is not blocked",
+        crate::diag::short_fingerprint(fingerprint)));
+}
+
+pub fn clear_backoff() {
+    if std::fs::remove_file(backoff_path()).is_ok() {
+        crate::diag::log("auto-update: install backoff cleared");
+    }
+}
+
+/// Pending file: `fingerprint\nbuild-stamp-of-downloader`.
+/// Promote to the installed baseline only when a different
+/// build is running (the patched build itself) — the same
+/// build reopening means the install never landed.
+pub fn parse_pending(text: &str) -> Option<(&str, &str)> {
+    let mut lines = text.lines();
+    Some((lines.next()?.trim(), lines.next()?.trim()))
+}
+
+fn write_pending(fingerprint: &str) {
+    let _ = std::fs::create_dir_all(crate::diag::app_dir());
+    let _ = std::fs::write(pending_path(),
+        format!("{fingerprint}\n{}\n", crate::diag::BUILD));
+}
+fn clear_pending() { let _ = std::fs::remove_file(pending_path()); }
+
+/// Helper-side success: promote pending to baseline and clear
+/// any backoff. Returns the promoted fingerprint, if any.
+fn promote_pending() -> Option<String> {
+    let text = std::fs::read_to_string(pending_path()).ok()?;
+    let (fp, _) = parse_pending(&text)?;
+    let fp = fp.to_string();
+    let _ = std::fs::create_dir_all(crate::diag::app_dir());
+    let _ = std::fs::write(crate::diag::fingerprint_path(), &fp);
+    clear_pending();
+    clear_backoff();
+    Some(fp)
+}
+
+/// Helper-side failure: back the pending fingerprint off and
+/// drop pending, leaving the old baseline untouched so the
+/// patch is offered again once the backoff expires.
+fn fail_pending() {
+    if let Ok(text) = std::fs::read_to_string(pending_path()) {
+        if let Some((fp, _)) = parse_pending(&text) {
+            record_backoff(&fp.to_string());
+        }
+    }
+    clear_pending();
+}
+
 /// Some(release) when an update/patch should be offered.
 /// First check at the current version baselines the fingerprint
 /// so a fresh install is never nagged about itself.
@@ -77,7 +178,22 @@ pub fn update_available(rel: &Release) -> bool {
             rel.version));
         return false;
     }
-    // Same version: patch if fingerprint differs from baseline.
+    // Same version: a pending fingerprint matching the latest
+    // asset, seen by a different build than the one that
+    // downloaded it, means the patched build is now running:
+    // promote it to the baseline and clear any backoff.
+    if let Ok(text) = std::fs::read_to_string(pending_path()) {
+        if let Some((fp, build)) = parse_pending(&text) {
+            if fp == rel.fingerprint && build != crate::diag::BUILD {
+                promote_pending();
+                crate::diag::log(format!(
+                    "update check: pending fingerprint promoted                      to installed baseline ({})",
+                    crate::diag::short_fingerprint(fp)));
+                return false;
+            }
+        }
+    }
+    // Patch if fingerprint differs from baseline.
     let path = crate::diag::fingerprint_path();
     match std::fs::read_to_string(&path) {
         Ok(saved) => {
@@ -107,6 +223,19 @@ pub fn update_available(rel: &Release) -> bool {
 /// helper copy after this process exits. Mac: open the DMG to drag in.
 /// Returns Ok(true) when the app should exit for the install.
 pub fn download_and_install(rel: &Release) -> Result<bool, String> {
+    match download_and_install_inner(rel) {
+        Ok(done) => Ok(done),
+        Err(e) => {
+            // Never loop auto-install on a failing asset, and
+            // never leave it baselined/pending as if installed.
+            clear_pending();
+            record_backoff(&rel.fingerprint);
+            Err(e)
+        }
+    }
+}
+
+fn download_and_install_inner(rel: &Release) -> Result<bool, String> {
     let resp = ureq::get(&rel.asset_url)
         .set("User-Agent", "LevelingReality")
         .call().map_err(|e| e.to_string())?;
@@ -131,9 +260,10 @@ pub fn download_and_install(rel: &Release) -> Result<bool, String> {
     std::fs::write(&file, &bytes)
         .map_err(|e| format!("update staging write failed [{}]: {e}",
             crate::diag::io_error_code(&e)))?;
-    // Remember fingerprint so the patched build baselines itself.
-    let _ = std::fs::create_dir_all(crate::diag::app_dir());
-    let _ = std::fs::write(crate::diag::fingerprint_path(), &rel.fingerprint);
+    // Pending, not baseline: promoted only after the install
+    // succeeds (helper on Windows; the patched build's first
+    // check on Mac), so a failure stays offerable.
+    write_pending(&rel.fingerprint);
     crate::diag::log(format!("update downloaded and size-verified {} ({} bytes)", rel.asset_name, bytes.len()));
     #[cfg(target_os = "windows")]
     {
@@ -145,8 +275,15 @@ pub fn download_and_install(rel: &Release) -> Result<bool, String> {
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open").arg(&file)
+        let child = std::process::Command::new("open").arg(&file)
             .spawn().map_err(|e| e.to_string())?;
+        crate::diag::log(format!(
+            "spawn: open DMG pid={} flags=n/a", child.id()));
+        // Manual drag-install: if it never lands, don't nag
+        // every opening — back this fingerprint off a day
+        // (Reinstall / patch bypasses). If it lands, the new
+        // build promotes pending and clears the backoff.
+        record_backoff(&rel.fingerprint);
         Ok(false) // DMG opens; drag to Applications, app stays open
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -261,6 +398,7 @@ fn run_apply_update(job: &ApplyUpdate) {
             "apply-update helper: parent pid={} still running \
              after 60s, aborting install (no relaunch)",
             job.parent_pid));
+        fail_pending();
         return;
     }
     crate::diag::log(format!(
@@ -275,18 +413,59 @@ fn run_apply_update(job: &ApplyUpdate) {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    match cmd.output() {
-        Ok(out) => crate::diag::log(format!(
-            "apply-update helper: installer exit {} code={:?} \
-             stdout={:?} stderr={:?}",
-            out.status, out.status.code(),
-            String::from_utf8_lossy(&out.stdout).trim()
-                .chars().take(500).collect::<String>(),
-            String::from_utf8_lossy(&out.stderr).trim()
-                .chars().take(500).collect::<String>())),
-        Err(e) => crate::diag::log(format!(
-            "apply-update helper: installer spawn failed: {e} \
-             os_error={:?}", e.raw_os_error())),
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let installer_ok = match cmd.spawn() {
+        Ok(child) => {
+            crate::diag::log(format!(
+                "apply-update helper: installer spawned pid={} \
+                 flags={}", child.id(),
+                if cfg!(target_os = "windows") {
+                    "0x08000000 (CREATE_NO_WINDOW)"
+                } else { "n/a" }));
+            match child.wait_with_output() {
+                Ok(out) => {
+                    crate::diag::log(format!(
+                        "apply-update helper: installer exit {} \
+                         code={:?} stdout={:?} stderr={:?}",
+                        out.status, out.status.code(),
+                        String::from_utf8_lossy(&out.stdout).trim()
+                            .chars().take(500).collect::<String>(),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                            .chars().take(500).collect::<String>()));
+                    out.status.success()
+                }
+                Err(e) => {
+                    crate::diag::log(format!(
+                        "apply-update helper: installer wait \
+                         failed: {e} os_error={:?}",
+                        e.raw_os_error()));
+                    false
+                }
+            }
+        }
+        Err(e) => {
+            crate::diag::log(format!(
+                "apply-update helper: installer spawn failed: \
+                 {e} os_error={:?}", e.raw_os_error()));
+            false
+        }
+    };
+    if installer_ok {
+        match promote_pending() {
+            Some(fp) => crate::diag::log(format!(
+                "apply-update helper: installer succeeded, \
+                 fingerprint baselined ({})",
+                crate::diag::short_fingerprint(&fp))),
+            None => crate::diag::log(
+                "apply-update helper: installer succeeded, no \
+                 pending fingerprint to baseline"),
+        }
+    } else {
+        crate::diag::log(
+            "apply-update helper: installer failed, backing \
+             this fingerprint off");
+        fail_pending();
     }
     // Relaunch either way: on installer failure this brings
     // the previous build back instead of leaving nothing.
@@ -298,10 +477,18 @@ fn run_apply_update(job: &ApplyUpdate) {
     if let Some(dir) = job.relaunch.parent() {
         cmd.current_dir(dir);
     }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
     match cmd.spawn() {
         Ok(child) => crate::diag::log(format!(
-            "apply-update helper: relaunched pid={} args={:?}, \
-             helper exiting", child.id(), job.relaunch_args)),
+            "apply-update helper: relaunched pid={} flags={} \
+             args={:?}, helper exiting", child.id(),
+            if cfg!(target_os = "windows") {
+                "0x08000000 (CREATE_NO_WINDOW)"
+            } else { "n/a" }, job.relaunch_args)),
         Err(e) => crate::diag::log(format!(
             "apply-update helper: relaunch failed: {e} \
              os_error={:?}", e.raw_os_error())),
@@ -371,6 +558,29 @@ mod tests {
         assert!(job.relaunch_args.is_empty());
         // Helper spawn must never create a console.
         assert_eq!(HELPER_CREATION_FLAGS, 0x0800_0008);
+    }
+    #[test]
+    fn backoff_is_per_fingerprint_with_expiry() {
+        let now = 1_800_000_000u64;
+        let text = format!("fp-a\n{}\n", now + BACKOFF_SECS);
+        // Same fingerprint inside the window: blocked.
+        assert_eq!(parse_backoff(&text, "fp-a", now),
+                   Some(now + BACKOFF_SECS));
+        // A new fingerprint is never blocked.
+        assert_eq!(parse_backoff(&text, "fp-b", now), None);
+        // Expired (at/after expiry): not blocked.
+        assert_eq!(parse_backoff(&text, "fp-a",
+                   now + BACKOFF_SECS), None);
+        assert_eq!(parse_backoff(&text, "fp-a",
+                   now + BACKOFF_SECS + 1), None);
+        // Malformed files never block.
+        assert_eq!(parse_backoff("", "fp-a", now), None);
+        assert_eq!(parse_backoff("fp-a", "fp-a", now), None);
+        assert_eq!(parse_backoff("fp-a\nsoon", "fp-a", now), None);
+        assert!(BACKOFF_SECS <= 24 * 60 * 60);
+        assert_eq!(parse_pending("fp-a\nabc123\n"),
+                   Some(("fp-a", "abc123")));
+        assert_eq!(parse_pending("fp-a"), None);
     }
     #[test]
     fn apply_update_parse_rejects_malformed() {

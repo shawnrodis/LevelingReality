@@ -135,6 +135,58 @@ pub fn read_log() -> String {
     std::fs::read_to_string(log_path()).unwrap_or_else(|_| "(no log yet)".into())
 }
 
+/// Cap for Copy log: pasting a whole (up to 1 MB) log into a
+/// chat/issue truncates at the paste end, which kept the
+/// oldest lines and dropped the newest — the useful end.
+/// Copy only the newest ~24k chars instead.
+pub const COPY_LOG_MAX_CHARS: usize = 24_000;
+
+/// Newest whole lines of `log_text` fitting COPY_LOG_MAX_CHARS
+/// including the header, redacted the same way Send log is.
+/// Returns (text, copied_lines, total_lines). Pure.
+pub fn copy_log_text(log_text: &str, timestamp: &str)
+    -> (String, usize, usize)
+{
+    let redacted = redact_for_issue(log_text);
+    let lines: Vec<&str> = redacted.lines().collect();
+    let total = lines.len();
+    // Reserve header space with the widest line counts, so
+    // the finished text never exceeds the cap.
+    let header_reserve = format!(
+        "Leveling Reality diagnostics (copied {timestamp}, newest {total} of {total} lines)\n").chars().count();
+    let budget = COPY_LOG_MAX_CHARS.saturating_sub(header_reserve);
+    let mut used = 0usize;
+    let mut start = total;
+    while start > 0 {
+        let cost = lines[start - 1].chars().count() + 1; // + newline
+        if used + cost > budget { break; }
+        used += cost;
+        start -= 1;
+    }
+    let mut tail: Vec<&str> = lines[start..].to_vec();
+    if tail.is_empty() && total > 0 {
+        // Newest line alone exceeds the budget (log lines are
+        // capped at write time, so this is only defensive):
+        // keep its newest chars rather than copying nothing.
+        let last = lines[total - 1];
+        let keep: String = last.chars().rev().take(budget)
+            .collect::<String>().chars().rev().collect();
+        let header = format!(
+            "Leveling Reality diagnostics (copied {timestamp}, newest 1 of {total} lines)\n");
+        return (format!("{header}{keep}"), 1, total);
+    }
+    if tail.is_empty() { tail.push("(log was empty)"); }
+    let copied = total - start;
+    let header = format!(
+        "Leveling Reality diagnostics (copied {timestamp}, newest {copied} of {total} lines)");
+    (format!("{header}\n{}", tail.join("\n")), copied, total)
+}
+
+/// Copy-log payload for the current log file.
+pub fn copy_log() -> (String, usize, usize) {
+    copy_log_text(&read_log(), &timestamp_now())
+}
+
 /// Real Downloads folder via the OS Known Folder API
 /// (SHGetKnownFolderPath FOLDERID_Downloads on Windows via
 /// `dirs`), so a relocated/OneDrive Downloads matches
@@ -298,8 +350,22 @@ pub fn os_version() -> String {
     #[cfg(windows)]
     {
         // `ver` prints e.g. "Microsoft Windows [Version 10.0.26100.1]".
-        if let Ok(out) = std::process::Command::new("cmd")
-            .args(["/c", "ver"]).output() {
+        // cmd is a console program: CREATE_NO_WINDOW or a
+        // console flashes at every startup.
+        use std::os::windows::process::CommandExt;
+        let spawned = std::process::Command::new("cmd")
+            .args(["/c", "ver"])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdout(std::process::Stdio::piped())
+            .spawn();
+        match &spawned {
+            Ok(child) => log(format!(
+                "spawn: cmd /c ver pid={} flags=0x08000000                  (CREATE_NO_WINDOW)", child.id())),
+            Err(e) => log(format!(
+                "spawn: cmd /c ver failed: {e} os_error={:?}",
+                e.raw_os_error())),
+        }
+        if let Ok(out) = spawned.and_then(|c| c.wait_with_output()) {
             let text = String::from_utf8_lossy(&out.stdout);
             if let Some(v) = text.split_whitespace()
                 .find(|w| w.chars().next().map(|c| c.is_ascii_digit())
@@ -513,12 +579,28 @@ pub fn issue_url(repo: &str, app: &str, version: &str, log_text: &str) -> String
 /// (rundll32), so `&` in the query cannot split the command.
 pub fn open_browser(url: &str) -> Result<(), String> {
     #[cfg(windows)]
-    let spawned = std::process::Command::new("rundll32")
-        .args(["url.dll,FileProtocolHandler", url]).spawn();
+    let spawned = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn()
+    };
     #[cfg(target_os = "macos")]
     let spawned = std::process::Command::new("open").arg(url).spawn();
     #[cfg(all(not(windows), not(target_os = "macos")))]
     let spawned = std::process::Command::new("xdg-open").arg(url).spawn();
+    // Log pid/flags only — the URL carries the log tail.
+    match &spawned {
+        Ok(child) => log(format!(
+            "spawn: browser opener pid={} flags={}",
+            child.id(),
+            if cfg!(windows) { "0x08000000 (CREATE_NO_WINDOW)" }
+            else { "n/a" })),
+        Err(e) => log(format!(
+            "spawn: browser opener failed: {e} os_error={:?}",
+            e.raw_os_error())),
+    }
     spawned.map(|_| ()).map_err(|e| format!("could not open the browser: {e}"))
 }
 
@@ -593,6 +675,39 @@ mod tests {
         // Empty log still opens a usable form.
         let url = issue_url("shawnrodis/Example", "Example", "1.2.3", "");
         assert!(url.contains("log%20was%20empty"));
+    }
+
+    #[test]
+    fn copy_log_keeps_newest_whole_lines_within_cap() {
+        let big: String = (0..5000)
+            .map(|i| format!("2026-12-28 00:00:00 UTC line {i} diagnostics text\n"))
+            .collect();
+        let (text, copied, total) =
+            copy_log_text(&big, "2026-12-28 01:02:03 UTC");
+        assert_eq!(total, 5000);
+        assert!(copied < total && copied > 100);
+        assert!(text.chars().count() <= COPY_LOG_MAX_CHARS,
+            "{} chars", text.chars().count());
+        assert!(text.starts_with(
+            "Leveling Reality diagnostics (copied 2026-12-28 01:02:03 UTC, newest "));
+        assert!(text.contains(&format!("of {total} lines)")));
+        // Newest kept, oldest dropped, no partial first line.
+        assert!(text.ends_with("line 4999 diagnostics text"));
+        assert!(!text.contains("line 0 diagnostics"));
+        let first = text.lines().nth(1).unwrap();
+        assert!(first.starts_with("2026-12-28 00:00:00 UTC line "),
+            "partial line: {first}");
+        // Small log copies whole; redaction still applies.
+        let (text, copied, total) = copy_log_text(
+            "open C:\\Users\\someone\\x.wav\nsecond\n",
+            "2026-12-28 01:02:03 UTC");
+        assert_eq!((copied, total), (2, 2));
+        assert!(!text.contains("someone"));
+        assert!(text.ends_with("second"));
+        // Empty log still copies a header.
+        let (text, copied, total) = copy_log_text("", "t");
+        assert_eq!((copied, total), (0, 0));
+        assert!(text.contains("newest 0 of 0 lines"));
     }
 
     #[test]

@@ -449,7 +449,30 @@ impl App {
                         diag::log(format!("update check: latest v{}, current v{}, force={force}, {}ms, {}",
                             rel.version, updater::VERSION, check_ms,
                             diag::short_fingerprint(&rel.fingerprint)));
-                        if force || updater::update_available(&rel) {
+                        // Failed-install backoff (per
+                        // fingerprint, 24h): auto-install waits,
+                        // manual Reinstall / patch (force) and
+                        // Update now bypass it.
+                        let backed_off = if force {
+                            None
+                        } else {
+                            updater::backoff_until(&rel)
+                        };
+                        if let Some(until) = backed_off {
+                            if updater::update_available(&rel) {
+                                self.update = Some(rel.clone());
+                                self.update_deferred = false;
+                                diag::log(format!(
+                                    "auto-update: v{} ({}) backed off after a failed install until unix {until}; not auto-installing (Update now / Reinstall retries)",
+                                    rel.version,
+                                    diag::short_fingerprint(&rel.fingerprint)));
+                                self.update_status = format!(
+                                    "Version {} failed to install recently — will retry automatically later. Update now retries immediately.",
+                                    rel.version);
+                            } else {
+                                self.update_status = "You're up to date.".into();
+                            }
+                        } else if force || updater::update_available(&rel) {
                             // Fleet standard (Homestead/Picket):
                             // detected update/patch installs
                             // itself, no click needed.
@@ -622,16 +645,27 @@ impl App {
 }
 
 fn open_folder(dir: &PathBuf) {
-    let r = if cfg!(target_os = "windows") {
-        std::process::Command::new("explorer").arg(dir).spawn()
-    } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(dir).spawn()
-    } else {
-        std::process::Command::new("xdg-open").arg(dir).spawn()
+    #[cfg(target_os = "windows")]
+    let r = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer").arg(dir)
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn()
     };
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg(dir).spawn();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let r = std::process::Command::new("xdg-open").arg(dir).spawn();
     match r {
-        Ok(_) => diag::log(format!("opened export folder {}", dir.display())),
-        Err(e) => diag::log(format!("open export folder {} failed: {e}", dir.display())),
+        Ok(child) => diag::log(format!(
+            "opened export folder {} (spawn pid={} flags={})",
+            dir.display(), child.id(),
+            if cfg!(target_os = "windows") {
+                "0x08000000 (CREATE_NO_WINDOW)"
+            } else { "n/a" })),
+        Err(e) => diag::log(format!(
+            "open export folder {} failed: {e} os_error={:?}",
+            dir.display(), e.raw_os_error())),
     }
 }
 
@@ -1474,11 +1508,21 @@ impl eframe::App for App {
                     }
                     ui.horizontal(|ui| {
                         if ui.button("Copy log").clicked() {
-                            let text = diag::read_log();
-                            let lines = text.lines().count();
+                            // Newest ~24k chars, whole lines,
+                            // redacted: a whole-log copy
+                            // truncates at the paste end and
+                            // loses the newest lines.
+                            let (text, copied, total) = diag::copy_log();
+                            let chars = text.chars().count();
                             ctx.copy_text(text);
-                            diag::log(format!("log copied to clipboard ({lines} lines)"));
-                            self.status = "Log copied.".into();
+                            // egui copy_text is fire-and-forget:
+                            // no clipboard readback API, so this
+                            // logs the dispatch, not a verified
+                            // clipboard contents check.
+                            diag::log(format!(
+                                "log copied to clipboard: newest {copied} of {total} lines, {chars} chars (egui has no clipboard readback; dispatch only)"));
+                            self.status = format!(
+                                "Log copied (newest {copied} of {total} lines).");
                         }
                         if ui.button("Send log").clicked() {
                             // Opens a prefilled GitHub issue in
