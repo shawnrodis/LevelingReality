@@ -1561,6 +1561,10 @@ fn main() -> eframe::Result<()> {
     // Crash hook first, so even a startup panic leaves a
     // report in Downloads.
     diag::init();
+    // Self-update helper mode: no GUI, install + relaunch only.
+    if updater::run_apply_update_helper_if_requested() {
+        return Ok(());
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Leveling Reality")
         .with_inner_size([1020.0, 740.0])
