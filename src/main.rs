@@ -1565,8 +1565,11 @@ fn main() -> eframe::Result<()> {
         .with_title("Leveling Reality")
         .with_inner_size([1020.0, 740.0])
         .with_min_inner_size([860.0, 600.0]);
-    if let Some(icon) = eframe::icon_data::from_png_bytes(
-        include_bytes!("../assets/icon.png")).ok() {
+    #[cfg(target_os = "windows")]
+    let icon_bytes: &[u8] = include_bytes!("../assets/icon-windows.png");
+    #[cfg(not(target_os = "windows"))]
+    let icon_bytes: &[u8] = include_bytes!("../assets/icon.png");
+    if let Some(icon) = eframe::icon_data::from_png_bytes(icon_bytes).ok() {
         viewport = viewport.with_icon(icon);
     }
     let options = eframe::NativeOptions {
