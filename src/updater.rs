@@ -277,8 +277,9 @@ fn download_and_install_inner(rel: &Release) -> Result<bool, String> {
     {
         let child = std::process::Command::new("open").arg(&file)
             .spawn().map_err(|e| e.to_string())?;
-        crate::diag::log(format!(
-            "spawn: open DMG pid={} flags=n/a", child.id()));
+        crate::diag::log_spawn("auto-update: open DMG for drag-install",
+            "open", &[file.to_string_lossy().into_owned()],
+            child.id(), None);
         // Manual drag-install: if it never lands, don't nag
         // every opening — back this fingerprint off a day
         // (Reinstall / patch bypasses). If it lands, the new
@@ -366,7 +367,9 @@ pub fn run_apply_update_helper_if_requested() -> bool {
     match parse_apply_update(&args) {
         None => false,
         Some(Err(e)) => {
-            crate::diag::log(format!("apply-update helper: {e}"));
+            crate::diag::log(format!(
+                "apply-update helper: app=LevelingReality pid={} start (malformed invocation: {e}); exit",
+                std::process::id()));
             true
         }
         Some(Ok(job)) => { run_apply_update(&job); true }
@@ -375,8 +378,7 @@ pub fn run_apply_update_helper_if_requested() -> bool {
 
 fn run_apply_update(job: &ApplyUpdate) {
     crate::diag::log(format!(
-        "apply-update helper start: pid={} parent_pid={} \
-         installer={} relaunch={} relaunch_args={:?}",
+        "apply-update helper start: app=LevelingReality pid={} parent_pid={} installer={} relaunch={} relaunch_args={:?}",
         std::process::id(), job.parent_pid,
         job.installer.display(), job.relaunch.display(),
         job.relaunch_args));
@@ -399,6 +401,9 @@ fn run_apply_update(job: &ApplyUpdate) {
              after 60s, aborting install (no relaunch)",
             job.parent_pid));
         fail_pending();
+        crate::diag::log(format!(
+            "apply-update helper exit: pid={} reason=parent-still-running",
+            std::process::id()));
         return;
     }
     crate::diag::log(format!(
@@ -417,12 +422,13 @@ fn run_apply_update(job: &ApplyUpdate) {
         .stderr(std::process::Stdio::piped());
     let installer_ok = match cmd.spawn() {
         Ok(child) => {
-            crate::diag::log(format!(
-                "apply-update helper: installer spawned pid={} \
-                 flags={}", child.id(),
+            crate::diag::log_spawn(
+                "apply-update helper: silent installer",
+                &job.installer.to_string_lossy(),
+                &["/S".to_string()], child.id(),
                 if cfg!(target_os = "windows") {
-                    "0x08000000 (CREATE_NO_WINDOW)"
-                } else { "n/a" }));
+                    Some(0x0800_0000)
+                } else { None });
             match child.wait_with_output() {
                 Ok(out) => {
                     crate::diag::log(format!(
@@ -445,9 +451,13 @@ fn run_apply_update(job: &ApplyUpdate) {
             }
         }
         Err(e) => {
-            crate::diag::log(format!(
-                "apply-update helper: installer spawn failed: \
-                 {e} os_error={:?}", e.raw_os_error()));
+            crate::diag::log_spawn_failed(
+                "apply-update helper: silent installer",
+                &job.installer.to_string_lossy(),
+                &["/S".to_string()],
+                if cfg!(target_os = "windows") {
+                    Some(0x0800_0000)
+                } else { None }, &e);
             false
         }
     };
@@ -483,16 +493,23 @@ fn run_apply_update(job: &ApplyUpdate) {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     match cmd.spawn() {
-        Ok(child) => crate::diag::log(format!(
-            "apply-update helper: relaunched pid={} flags={} \
-             args={:?}, helper exiting", child.id(),
+        Ok(child) => crate::diag::log_spawn(
+            "apply-update helper: relaunch app",
+            &job.relaunch.to_string_lossy(), &job.relaunch_args,
+            child.id(),
             if cfg!(target_os = "windows") {
-                "0x08000000 (CREATE_NO_WINDOW)"
-            } else { "n/a" }, job.relaunch_args)),
-        Err(e) => crate::diag::log(format!(
-            "apply-update helper: relaunch failed: {e} \
-             os_error={:?}", e.raw_os_error())),
+                Some(0x0800_0000)
+            } else { None }),
+        Err(e) => crate::diag::log_spawn_failed(
+            "apply-update helper: relaunch app",
+            &job.relaunch.to_string_lossy(), &job.relaunch_args,
+            if cfg!(target_os = "windows") {
+                Some(0x0800_0000)
+            } else { None }, &e),
     }
+    crate::diag::log(format!(
+        "apply-update helper exit: pid={} installer_ok={installer_ok}",
+        std::process::id()));
 }
 
 /// Stage a copy of this exe beside the installer and spawn it
@@ -529,10 +546,9 @@ fn spawn_apply_update_helper(installer: &std::path::Path,
         .stderr(std::process::Stdio::null())
         .creation_flags(HELPER_CREATION_FLAGS)
         .spawn().map_err(|e| format!("{e} (os_error={:?})", e.raw_os_error()))?;
-    crate::diag::log(format!(
-        "apply-update helper spawned: pid={} flags=0x{:08x} \
-         (CREATE_NO_WINDOW|DETACHED_PROCESS) helper={} args={:?}",
-        child.id(), HELPER_CREATION_FLAGS, helper.display(), args));
+    crate::diag::log_spawn("auto-update: spawn apply-update helper",
+        &helper.to_string_lossy(), &args, child.id(),
+        Some(HELPER_CREATION_FLAGS));
     Ok(())
 }
 

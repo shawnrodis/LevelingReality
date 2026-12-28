@@ -331,6 +331,56 @@ pub fn install_panic_hook() {
     });
 }
 
+// ---- Spawn instrumentation ----
+//
+// Every child-process spawn logs one line so a stray console
+// window can be traced to its origin: app, child pid, exe
+// basename, redacted args, creation flags, and what triggered
+// it. The log line itself carries the timestamp; it is also
+// repeated in the line so a copied fragment stands alone.
+
+fn flags_label(flags: Option<u32>) -> String {
+    match flags {
+        None => "n/a".into(),
+        Some(f) => {
+            let mut names = Vec::new();
+            if f & 0x0800_0000 != 0 { names.push("CREATE_NO_WINDOW"); }
+            if f & 0x0000_0008 != 0 { names.push("DETACHED_PROCESS"); }
+            if names.is_empty() { names.push("none"); }
+            format!("0x{f:08x} ({})", names.join("|"))
+        }
+    }
+}
+
+fn spawn_line(context: &str, program: &str, args: &[String],
+              pid: Option<u32>, flags: Option<u32>) -> String {
+    // Basename splitting on both separators: a Windows path
+    // logged from any platform still reads as just the exe.
+    let exe = program.rsplit(['\\', '/']).next()
+        .filter(|n| !n.is_empty()).unwrap_or(program);
+    let args: Vec<String> = args.iter().map(|a| {
+        redact_for_issue(a).chars().take(200).collect()
+    }).collect();
+    format!(
+        "spawn: app=LevelingReality time={} pid={} exe={exe} args={args:?} flags={} context={context} parent_pid={}",
+        timestamp_now(),
+        pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+        flags_label(flags), std::process::id())
+}
+
+pub fn log_spawn(context: &str, program: &str, args: &[String],
+                 pid: u32, flags: Option<u32>) {
+    log(spawn_line(context, program, args, Some(pid), flags));
+}
+
+pub fn log_spawn_failed(context: &str, program: &str,
+                        args: &[String], flags: Option<u32>,
+                        e: &std::io::Error) {
+    log(format!("{} FAILED: {e} os_error={:?}",
+        spawn_line(context, program, args, None, flags),
+        e.raw_os_error()));
+}
+
 // ---- Session / environment instrumentation ----
 
 static SESSION_START: OnceLock<std::time::Instant> = OnceLock::new();
@@ -359,11 +409,12 @@ pub fn os_version() -> String {
             .stdout(std::process::Stdio::piped())
             .spawn();
         match &spawned {
-            Ok(child) => log(format!(
-                "spawn: cmd /c ver pid={} flags=0x08000000                  (CREATE_NO_WINDOW)", child.id())),
-            Err(e) => log(format!(
-                "spawn: cmd /c ver failed: {e} os_error={:?}",
-                e.raw_os_error())),
+            Ok(child) => log_spawn("startup OS-version query",
+                "cmd", &["/c".into(), "ver".into()],
+                child.id(), Some(0x0800_0000)),
+            Err(e) => log_spawn_failed("startup OS-version query",
+                "cmd", &["/c".into(), "ver".into()],
+                Some(0x0800_0000), e),
         }
         if let Ok(out) = spawned.and_then(|c| c.wait_with_output()) {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -590,16 +641,21 @@ pub fn open_browser(url: &str) -> Result<(), String> {
     let spawned = std::process::Command::new("open").arg(url).spawn();
     #[cfg(all(not(windows), not(target_os = "macos")))]
     let spawned = std::process::Command::new("xdg-open").arg(url).spawn();
-    // Log pid/flags only — the URL carries the log tail.
+    // Args logged with the URL redacted: it carries the log tail.
+    #[cfg(windows)]
+    let (program, args) = ("rundll32", vec![
+        "url.dll,FileProtocolHandler".to_string(),
+        "<url redacted>".to_string()]);
+    #[cfg(target_os = "macos")]
+    let (program, args) = ("open", vec!["<url redacted>".to_string()]);
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let (program, args) = ("xdg-open", vec!["<url redacted>".to_string()]);
+    let flags = if cfg!(windows) { Some(0x0800_0000) } else { None };
     match &spawned {
-        Ok(child) => log(format!(
-            "spawn: browser opener pid={} flags={}",
-            child.id(),
-            if cfg!(windows) { "0x08000000 (CREATE_NO_WINDOW)" }
-            else { "n/a" })),
-        Err(e) => log(format!(
-            "spawn: browser opener failed: {e} os_error={:?}",
-            e.raw_os_error())),
+        Ok(child) => log_spawn("open browser (Send log)",
+            program, &args, child.id(), flags),
+        Err(e) => log_spawn_failed("open browser (Send log)",
+            program, &args, flags, e),
     }
     spawned.map(|_| ()).map_err(|e| format!("could not open the browser: {e}"))
 }
@@ -708,6 +764,22 @@ mod tests {
         let (text, copied, total) = copy_log_text("", "t");
         assert_eq!((copied, total), (0, 0));
         assert!(text.contains("newest 0 of 0 lines"));
+    }
+
+    #[test]
+    fn spawn_line_names_origin_and_redacts_args() {
+        let line = spawn_line("startup OS-version query",
+            r"C:\Windows\System32\cmd.exe",
+            &["/c".into(), r"ver C:\Users\someone\x".into()],
+            Some(4242), Some(0x0800_0008));
+        assert!(line.contains("app=LevelingReality"), "{line}");
+        assert!(line.contains("pid=4242"), "{line}");
+        assert!(line.contains("exe=cmd.exe"), "{line}");
+        assert!(line.contains("flags=0x08000008 (CREATE_NO_WINDOW|DETACHED_PROCESS)"), "{line}");
+        assert!(line.contains("context=startup OS-version query"), "{line}");
+        assert!(!line.contains("someone"), "{line}");
+        assert!(spawn_line("x", "open", &[], Some(1), None)
+            .contains("flags=n/a"));
     }
 
     #[test]

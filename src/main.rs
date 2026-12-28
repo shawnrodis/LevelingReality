@@ -656,16 +656,22 @@ fn open_folder(dir: &PathBuf) {
     let r = std::process::Command::new("open").arg(dir).spawn();
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let r = std::process::Command::new("xdg-open").arg(dir).spawn();
+    #[cfg(target_os = "windows")]
+    let program = "explorer";
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let program = "xdg-open";
+    let flags = if cfg!(target_os = "windows") {
+        Some(0x0800_0000)
+    } else { None };
+    let args = vec![dir.to_string_lossy().into_owned()];
     match r {
-        Ok(child) => diag::log(format!(
-            "opened export folder {} (spawn pid={} flags={})",
-            dir.display(), child.id(),
-            if cfg!(target_os = "windows") {
-                "0x08000000 (CREATE_NO_WINDOW)"
-            } else { "n/a" })),
-        Err(e) => diag::log(format!(
-            "open export folder {} failed: {e} os_error={:?}",
-            dir.display(), e.raw_os_error())),
+        Ok(child) => diag::log_spawn(
+            "open export folder button", program, &args,
+            child.id(), flags),
+        Err(e) => diag::log_spawn_failed(
+            "open export folder button", program, &args, flags, &e),
     }
 }
 
