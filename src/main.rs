@@ -157,6 +157,7 @@ struct App {
     screenshot_ppp: f32,
     // Diagnostics state-change watcher (scale/focus/resize/wake).
     diag_last_frame: f64,
+    diag_stall_watchdog: diag::FrameStallWatchdog,
     diag_last_scale: f32,
     diag_last_focused: Option<bool>,
     diag_pending_size: Option<(f32, f32, f64)>,
@@ -229,7 +230,9 @@ impl App {
             busy: 0, progress: None, cpu_pct: 0.0, cpu_peak: 0.0, cpu_sum: 0.0, cpu_samples: 0, just_exported: false, soft_clip: false, export_dir, show_settings: false, tx, rx,
             update: None, update_status: String::new(), update_installing: false, update_deferred: false,
             target_changed_at: -10.0, screenshot_pending: None, screenshot_main: None, screenshot_wait_frames: 0, settings_rect: None, screenshot_ppp: 1.0,
-            diag_last_frame: 0.0, diag_last_scale: 0.0, diag_last_focused: None,
+            diag_last_frame: 0.0,
+            diag_stall_watchdog: diag::FrameStallWatchdog::default(),
+            diag_last_scale: 0.0, diag_last_focused: None,
             diag_pending_size: None, diag_logged_size: (0.0, 0.0),
             gpu_info,
         };
@@ -1017,11 +1020,22 @@ impl eframe::App for App {
         // wake/stall frame gaps, DPI scale, focus, settled resize.
         {
             let now = ctx.input(|i| i.time);
-            if self.diag_last_frame > 0.0 && now - self.diag_last_frame > 5.0 {
-                diag::log(format!(
-                    "frame gap {:.1}s (sleep/wake or stall)", now - self.diag_last_frame));
+            // UI freeze watchdog: frame gap over 2s logs
+            // once, repeats inside a minute are counted.
+            // The 1s heartbeat repaint below keeps frames
+            // coming while idle so a gap means a stall (or
+            // sleep), not just an untouched window.
+            if self.diag_last_frame > 0.0 {
+                if let Some(line) = self.diag_stall_watchdog
+                    .observe(now - self.diag_last_frame, now)
+                {
+                    diag::log(line);
+                }
             }
             self.diag_last_frame = now;
+            diag::set_update_status(&self.update_status);
+            ctx.request_repaint_after(
+                std::time::Duration::from_secs(1));
             let scale = ctx.pixels_per_point();
             if self.diag_last_scale > 0.0 && (scale - self.diag_last_scale).abs() > 0.01 {
                 let win = ctx.content_rect();

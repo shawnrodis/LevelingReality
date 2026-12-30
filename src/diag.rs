@@ -147,13 +147,14 @@ pub const COPY_LOG_MAX_CHARS: usize = 24_000;
 pub fn copy_log_text(log_text: &str, timestamp: &str)
     -> (String, usize, usize)
 {
+    let health = health_line("LevelingReality", VERSION);
     let redacted = redact_for_issue(log_text);
     let lines: Vec<&str> = redacted.lines().collect();
     let total = lines.len();
     // Reserve header space with the widest line counts, so
     // the finished text never exceeds the cap.
     let header_reserve = format!(
-        "Leveling Reality diagnostics (copied {timestamp}, newest {total} of {total} lines)\n").chars().count();
+        "{health}\nLeveling Reality diagnostics (copied {timestamp}, newest {total} of {total} lines)\n").chars().count();
     let budget = COPY_LOG_MAX_CHARS.saturating_sub(header_reserve);
     let mut used = 0usize;
     let mut start = total;
@@ -172,14 +173,198 @@ pub fn copy_log_text(log_text: &str, timestamp: &str)
         let keep: String = last.chars().rev().take(budget)
             .collect::<String>().chars().rev().collect();
         let header = format!(
-            "Leveling Reality diagnostics (copied {timestamp}, newest 1 of {total} lines)\n");
+            "{health}\nLeveling Reality diagnostics (copied {timestamp}, newest 1 of {total} lines)\n");
         return (format!("{header}{keep}"), 1, total);
     }
     if tail.is_empty() { tail.push("(log was empty)"); }
     let copied = total - start;
     let header = format!(
-        "Leveling Reality diagnostics (copied {timestamp}, newest {copied} of {total} lines)");
+        "{health}\nLeveling Reality diagnostics (copied {timestamp}, newest {copied} of {total} lines)");
     (format!("{header}\n{}", tail.join("\n")), copied, total)
+}
+
+// ---- Health summary / update preflight / stall watchdog ----
+
+static UPDATE_STATUS: Mutex<String> = Mutex::new(String::new());
+static LAST_CLOCK_SKEW_SECS: Mutex<Option<i64>> = Mutex::new(None);
+static OS_VERSION_CACHE: OnceLock<String> = OnceLock::new();
+
+/// Latest updater status for the health line. The editor
+/// mirrors its status text here; updater paths set it too, so
+/// a copied/shared log says where the updater stood.
+pub fn set_update_status(status: &str) {
+    if let Ok(mut g) = UPDATE_STATUS.lock() {
+        if *g != status {
+            *g = status.to_string();
+        }
+    }
+}
+
+pub fn update_status() -> String {
+    UPDATE_STATUS.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+/// One-line health summary: first line of every copied or
+/// shared log (Copy log, Send log, Downloads export, crash
+/// report), so a paste that loses its tail still identifies
+/// the app, build, OS, uptime, and updater state.
+pub fn health_line(app: &str, version: &str) -> String {
+    mark_session_start();
+    health_line_with(app, version, BUILD, &os_version(),
+        session_elapsed_secs(), &update_status())
+}
+
+/// Pure form of [health_line] for tests.
+pub fn health_line_with(app: &str, version: &str, build: &str,
+                        os: &str, uptime_secs: u64,
+                        update: &str) -> String {
+    let app: String = app.chars().filter(|c| !c.is_whitespace()).collect();
+    let update = sanitize(if update.trim().is_empty() {
+        "not checked"
+    } else {
+        update.trim()
+    });
+    let update: String = update.chars().take(140).collect();
+    format!(
+        "health: app={app} version=v{version} build={build} \
+         os={} ({}/{}) uptime={uptime_secs}s update={update}",
+        sanitize(os), std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Epoch seconds for an HTTP Date header
+/// ("Wed, 30 Dec 2026 16:49:15 GMT"). Pure.
+pub fn parse_http_date_epoch(text: &str) -> Option<i64> {
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    // [weekday, day, month, year, hh:mm:ss, GMT]
+    if parts.len() < 5 {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let month: i64 = match parts[2] {
+        "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4,
+        "May" => 5, "Jun" => 6, "Jul" => 7, "Aug" => 8,
+        "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let mut hms = parts[4].split(':');
+    let (h, m, s): (i64, i64, i64) = (
+        hms.next()?.parse().ok()?,
+        hms.next()?.parse().ok()?,
+        hms.next()?.parse().ok()?);
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + m * 60 + s)
+}
+
+/// Record clock skew (local minus GitHub) from a response
+/// Date header; returns the skew in seconds. Logging only:
+/// a skewed clock never blocks an update.
+pub fn record_clock_skew(date_header: Option<&str>) -> Option<i64> {
+    let server = parse_http_date_epoch(date_header?)?;
+    let local = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64).unwrap_or(0);
+    let skew = local - server;
+    if let Ok(mut g) = LAST_CLOCK_SKEW_SECS.lock() {
+        *g = Some(skew);
+    }
+    Some(skew)
+}
+
+pub fn last_clock_skew_secs() -> Option<i64> {
+    LAST_CLOCK_SKEW_SECS.lock().ok().and_then(|g| *g)
+}
+
+/// Bytes an update wants free before it starts: the download
+/// plus the installed copy, with headroom. Pure.
+pub fn update_needed_bytes(asset_size: u64) -> u64 {
+    asset_size.saturating_mul(2)
+        .max(asset_size.saturating_add(64 * 1024 * 1024))
+}
+
+/// Preflight log line (pure): free disk on the update volume
+/// and clock skew vs GitHub, warning on either problem.
+/// Warnings only — nothing here blocks the update.
+pub fn update_preflight_line(free: Option<u64>, needed: u64,
+                             skew_secs: Option<i64>) -> String {
+    let disk = match free {
+        Some(f) if f >= needed => format!(
+            "free_disk_bytes={f} needed_bytes={needed} disk=ok"),
+        Some(f) => format!(
+            "free_disk_bytes={f} needed_bytes={needed} \
+             WARNING: insufficient free disk space for update"),
+        None => format!(
+            "free_disk_bytes=unknown needed_bytes={needed} \
+             disk=unknown"),
+    };
+    let clock = match skew_secs {
+        Some(s) if s.abs() > 300 => format!(
+            "clock_skew_s={s:+} WARNING: clock skew vs GitHub \
+             exceeds 5min (logging only, update continues)"),
+        Some(s) => format!("clock_skew_s={s:+} clock=ok"),
+        None => "clock_skew_s=unknown clock=unknown".to_string(),
+    };
+    format!("update preflight: {disk} {clock}")
+}
+
+/// Log free disk + clock skew before an update download or
+/// a staged install. `date_header` is the GitHub response
+/// Date when one is in hand; otherwise the last skew seen
+/// on an update check is reused.
+pub fn log_update_preflight(dir: &std::path::Path, asset_size: u64,
+                            date_header: Option<&str>) {
+    let _ = std::fs::create_dir_all(dir);
+    let free = fs2::available_space(dir).ok();
+    let skew = record_clock_skew(date_header)
+        .or_else(last_clock_skew_secs);
+    log(update_preflight_line(
+        free, update_needed_bytes(asset_size), skew));
+}
+
+/// UI freeze watchdog: a frame gap over 2s logs once;
+/// further stalls inside 60s are counted, not repeated, and
+/// the count rides the next logged stall. Pure decision —
+/// the caller owns the frame clock and the logging.
+#[derive(Clone, Default)]
+pub struct FrameStallWatchdog {
+    last_logged_at: Option<f64>,
+    suppressed: u64,
+}
+
+impl FrameStallWatchdog {
+    pub fn observe(&mut self, gap_secs: f64, now: f64)
+        -> Option<String>
+    {
+        if gap_secs <= 2.0 {
+            return None;
+        }
+        if let Some(at) = self.last_logged_at {
+            if now - at < 60.0 {
+                self.suppressed += 1;
+                return None;
+            }
+        }
+        self.last_logged_at = Some(now);
+        let suppressed = std::mem::take(&mut self.suppressed);
+        Some(if suppressed > 0 {
+            format!(
+                "WARNING: ui stall: frame gap {gap_secs:.1}s \
+                 (>{}s; {suppressed} more stall(s) in the last \
+                 minute suppressed; sleep/wake or a frozen UI)",
+                2)
+        } else {
+            format!(
+                "WARNING: ui stall: frame gap {gap_secs:.1}s \
+                 (>2s; sleep/wake or a frozen UI)")
+        })
+    }
 }
 
 /// Copy-log payload for the current log file.
@@ -245,7 +430,8 @@ fn recent_log_tail(max_lines: usize) -> String {
 pub fn crash_report_text(panic_msg: &str, location: &str,
                          thread: &str, backtrace: &str, tail: &str) -> String {
     format!(
-        "Leveling Reality crash report\n\
+        "{}\n\
+         Leveling Reality crash report\n\
          time: {}\n\
          version: v{VERSION} build {BUILD} ({}/{})\n\
          format: standalone\n\
@@ -255,6 +441,7 @@ pub fn crash_report_text(panic_msg: &str, location: &str,
          location: {location}\n\n\
          backtrace:\n{backtrace}\n\n\
          recent log (last lines):\n{tail}\n",
+        health_line("LevelingReality", VERSION),
         timestamp_now(), std::env::consts::OS, std::env::consts::ARCH,
         if enabled() { "on" } else { "off" })
 }
@@ -394,9 +581,15 @@ pub fn session_elapsed_secs() -> u64 {
     SESSION_START.get().map(|t| t.elapsed().as_secs()).unwrap_or(0)
 }
 
-/// OS version string for the startup line (best-effort, one
-/// short-lived query at startup; "unknown" when unavailable).
+/// OS version string for the startup line and health line
+/// (best-effort; "unknown" when unavailable). Cached: the
+/// Windows/macOS probes spawn a query and must not repeat
+/// per share.
 pub fn os_version() -> String {
+    OS_VERSION_CACHE.get_or_init(os_version_uncached).clone()
+}
+
+fn os_version_uncached() -> String {
     #[cfg(windows)]
     {
         // `ver` prints e.g. "Microsoft Windows [Version 10.0.26100.1]".
@@ -598,11 +791,12 @@ pub fn issue_url(repo: &str, app: &str, version: &str, log_text: &str) -> String
     let title = format!("Bug report ({app} v{version})");
     loop {
         let body = format!(
-            "Describe what happened:\n\n\n---\n\
+            "{}\nDescribe what happened:\n\n\n---\n\
              App: {app} v{version} ({}/{})\n\
              Diagnostics log{truncated_note}, redacted and truncated to fit this form. \
              Please review it before submitting and delete anything you do not want to share.\n\n\
              ```\n{tail}\n```\n",
+            health_line(app, version),
             std::env::consts::OS, std::env::consts::ARCH);
         let url = format!(
             "https://github.com/{repo}/issues/new?title={}&body={}",
@@ -745,12 +939,14 @@ mod tests {
         assert!(text.chars().count() <= COPY_LOG_MAX_CHARS,
             "{} chars", text.chars().count());
         assert!(text.starts_with(
-            "Leveling Reality diagnostics (copied 2026-12-28 01:02:03 UTC, newest "));
+            "health: app=LevelingReality version=v"), "{text}");
+        assert!(text.contains(
+            "\nLeveling Reality diagnostics (copied 2026-12-28 01:02:03 UTC, newest "));
         assert!(text.contains(&format!("of {total} lines)")));
         // Newest kept, oldest dropped, no partial first line.
         assert!(text.ends_with("line 4999 diagnostics text"));
         assert!(!text.contains("line 0 diagnostics"));
-        let first = text.lines().nth(1).unwrap();
+        let first = text.lines().nth(2).unwrap();
         assert!(first.starts_with("2026-12-28 00:00:00 UTC line "),
             "partial line: {first}");
         // Small log copies whole; redaction still applies.
@@ -795,4 +991,37 @@ mod tests {
         assert!(!os_version().is_empty());
     }
 
+    #[test]
+    fn health_preflight_and_stall_watchdog() {
+        let h = health_line_with("Leveling Reality", "0.1.0",
+            "abc123", "macOS 26.1", 95, "You're up to date.");
+        assert!(h.starts_with(
+            "health: app=LevelingReality version=v0.1.0 \
+             build=abc123 os=macOS 26.1 ("), "{h}");
+        assert!(h.contains("uptime=95s"), "{h}");
+        assert!(h.ends_with("update=You're up to date."), "{h}");
+        assert_eq!(parse_http_date_epoch(
+            "Wed, 30 Dec 2026 16:49:15 GMT"),
+            Some(1_798_649_355));
+        assert_eq!(parse_http_date_epoch("nope"), None);
+        let ok = update_preflight_line(
+            Some(10_000_000_000), update_needed_bytes(5_000_000),
+            Some(42));
+        assert!(ok.contains("disk=ok"), "{ok}");
+        assert!(ok.contains("clock_skew_s=+42 clock=ok"), "{ok}");
+        let bad = update_preflight_line(
+            Some(1_000), update_needed_bytes(5_000_000),
+            Some(900));
+        assert!(bad.contains(
+            "WARNING: insufficient free disk space"), "{bad}");
+        assert!(bad.contains(
+            "WARNING: clock skew vs GitHub exceeds 5min"), "{bad}");
+        let mut w = FrameStallWatchdog::default();
+        assert!(w.observe(1.5, 10.0).is_none());
+        assert!(w.observe(3.0, 13.0).unwrap()
+            .contains("ui stall: frame gap 3.0s"));
+        assert!(w.observe(4.0, 17.0).is_none());
+        assert!(w.observe(2.5, 80.0).unwrap()
+            .contains("1 more stall(s)"));
+    }
 }

@@ -40,10 +40,13 @@ pub fn check_latest() -> Result<Option<Release>, String> {
     let resp = ureq::get(&url)
         .set("User-Agent", "LevelingReality")
         .call().map_err(|e| match e {
-            ureq::Error::Status(code, _) =>
-                format!("update check HTTP {code}"),
+            ureq::Error::Status(code, r) => {
+                crate::diag::record_clock_skew(r.header("date"));
+                format!("update check HTTP {code}")
+            }
             other => format!("update check transport error: {other}"),
         })?;
+    crate::diag::record_clock_skew(resp.header("date"));
     let v: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
     let tag = v["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
     for a in v["assets"].as_array().cloned().unwrap_or_default() {
@@ -236,9 +239,16 @@ pub fn download_and_install(rel: &Release) -> Result<bool, String> {
 }
 
 fn download_and_install_inner(rel: &Release) -> Result<bool, String> {
+    let dir = std::env::temp_dir().join("leveling-reality-update");
     let resp = ureq::get(&rel.asset_url)
         .set("User-Agent", "LevelingReality")
         .call().map_err(|e| e.to_string())?;
+    // Before the body downloads: free disk on the staging
+    // volume + clock skew vs GitHub's Date header.
+    crate::diag::log_update_preflight(&dir, rel.asset_size,
+        resp.header("date"));
+    crate::diag::set_update_status(&format!(
+        "downloading update v{}", rel.version));
     let mut bytes = Vec::new();
     use std::io::Read;
     resp.into_reader().take(rel.asset_size + 1)
@@ -252,7 +262,6 @@ fn download_and_install_inner(rel: &Release) -> Result<bool, String> {
     if !(bytes.len() > 2 && &bytes[0..2] == b"MZ") {
         return Err("Download failed (not an installer)".into());
     }
-    let dir = std::env::temp_dir().join("leveling-reality-update");
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("update staging dir failed [{}]: {e}",
             crate::diag::io_error_code(&e)))?;
