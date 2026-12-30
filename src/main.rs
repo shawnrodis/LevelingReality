@@ -93,6 +93,27 @@ fn fmt_clock(secs: f64) -> String {
     else { format!("{}:{:02}", s/60, s%60) }
 }
 
+/// One measure batch's aggregate for the summary log line:
+/// per-track lines exist, this is the scan-friendly total.
+#[derive(Default)]
+struct MeasureStats {
+    ok: usize, failed: usize, silent: usize,
+    decode_health: usize, clipped: usize,
+    lufs_min: f32, lufs_max: f32,
+}
+impl MeasureStats {
+    fn note(&mut self, t: &Track) {
+        if self.ok == 0 { self.lufs_min = t.lufs; self.lufs_max = t.lufs; }
+        self.ok += 1;
+        self.lufs_min = self.lufs_min.min(t.lufs);
+        self.lufs_max = self.lufs_max.max(t.lufs);
+        if t.lufs <= -69.0 { self.silent += 1; }
+        if t.skipped_packets > 0 || t.decode_errors > 0
+            || t.nonfinite_samples > 0 { self.decode_health += 1; }
+        if t.clipped_samples > 0 { self.clipped += 1; }
+    }
+}
+
 enum Msg {
     // Sequence number keeps the track list in album order
     // even though measuring finishes out of order.
@@ -128,6 +149,7 @@ struct App {
     status: String,
     busy: usize,
     progress: Option<Progress>,
+    measure_stats: MeasureStats,
     cpu_pct: f32,
     cpu_peak: f32,
     cpu_sum: f64,
@@ -227,7 +249,7 @@ impl App {
             gestures: [Gesture::default(), Gesture::default()],
             startup_logged: false, screenshot_arm: false,
             mode: Mode::PerTrack, status: "Drop album tracks here, or add them below.".into(),
-            busy: 0, progress: None, cpu_pct: 0.0, cpu_peak: 0.0, cpu_sum: 0.0, cpu_samples: 0, just_exported: false, soft_clip: false, export_dir, show_settings: false, tx, rx,
+            busy: 0, progress: None, measure_stats: MeasureStats::default(), cpu_pct: 0.0, cpu_peak: 0.0, cpu_sum: 0.0, cpu_samples: 0, just_exported: false, soft_clip: false, export_dir, show_settings: false, tx, rx,
             update: None, update_status: String::new(), update_installing: false, update_deferred: false,
             target_changed_at: -10.0, screenshot_pending: None, screenshot_main: None, screenshot_wait_frames: 0, settings_rect: None, screenshot_ppp: 1.0,
             diag_last_frame: 0.0,
@@ -306,6 +328,7 @@ impl App {
         match &mut self.progress {
             Some(pr) if pr.kind == "Measuring" => { pr.total += n; }
             _ => { self.progress = Some(Progress::new("Measuring", n, 0.0));
+                   self.measure_stats = MeasureStats::default();
                    self.cpu_peak = 0.0; self.cpu_sum = 0.0; self.cpu_samples = 0; }
         }
         let tx = self.tx.clone();
@@ -397,8 +420,11 @@ impl App {
                     } else if let Some(pr) = &mut self.progress {
                         if pr.kind == "Measuring" { pr.done += 1; }
                     }
+                    match &r {
+                        Ok((t, _, _)) => self.measure_stats.note(t),
+                        Err(_) => self.measure_stats.failed += 1,
+                    }
                     self.log_progress_milestone();
-                    if self.busy == 0 { self.finish_progress(); }
                     match r {
                         Ok((t, decode_ms, measure_ms)) => {
                             diag::log(format!(
@@ -426,6 +452,9 @@ impl App {
                         }
                         Err(e) => { self.status = e.clone(); diag::log(e); }
                     }
+                    // After insert, so the measure summary's
+                    // loaded/ceiling counts include this track.
+                    if self.busy == 0 { self.finish_progress(); }
                 }
                 Msg::ExportProgress(done, total, current, ad, at) => {
                     if let Some(pr) = &mut self.progress {
@@ -611,6 +640,19 @@ impl App {
                 pr.kind, pr.done, pr.total,
                 fmt_clock(pr.started.elapsed().as_secs_f64()),
                 avg, self.cpu_peak, self.cpu_peak / 100.0));
+            if pr.kind == "Measuring" {
+                let st = &self.measure_stats;
+                let plans = self.plans();
+                diag::log(format!(
+                    "measure summary: {} ok, {} failed, LUFS {:.1}..{:.1}, silent={}, clipped={}, decode_health={}, ceiling_limited={} of {} loaded at target {:.0} LUFS / ceiling {:.1} dBTP (mode {:?})",
+                    st.ok, st.failed,
+                    if st.ok > 0 { st.lufs_min } else { 0.0 },
+                    if st.ok > 0 { st.lufs_max } else { 0.0 },
+                    st.silent, st.clipped, st.decode_health,
+                    plans.iter().filter(|p| p.limited).count(),
+                    self.tracks.len(), self.target, self.ceiling,
+                    self.mode));
+            }
         }
     }
 
@@ -757,6 +799,13 @@ fn export_all(tracks: &[Track], plans: &[Plan], dir: &PathBuf,
         }).into_iter()
         .map(|r| r.unwrap_or_else(|| Err("export thread panicked".into())))
         .collect();
+    let failed = results.iter().filter(|r| r.is_err()).count();
+    if failed > 0 {
+        diag::log(format!(
+            "export batch: {} of {} track(s) failed, wall {:.2}s; first error follows in status",
+            failed, results.len(),
+            batch_t0.elapsed().as_secs_f64()));
+    }
     let mut rows = Vec::new();
     let mut lines = Vec::new();
     for r in results {
