@@ -14,20 +14,64 @@ pub const BUILD: &str = env!("LR_BUILD");
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_LINE_CHARS: usize = 600;
 
-pub fn app_dir() -> PathBuf {
-    if let Ok(d) = std::env::var("LEVELING_REALITY_DIR") {
+/// Pure app-dir decision: macOS is ~/Library/Application
+/// Support/Leveling Reality and Documents is never even
+/// constructed (TCC-protected there); other platforms
+/// keep the known-folder Documents location unchanged.
+/// LEVELING_REALITY_DIR overrides everywhere.
+pub fn app_dir_for(is_macos: bool,
+                   override_dir: Option<&str>,
+                   home: Option<&std::path::Path>,
+                   documents: Option<&std::path::Path>)
+    -> PathBuf {
+    if let Some(d) = override_dir {
         if !d.trim().is_empty() { return PathBuf::from(d); }
     }
-    // Known Folder Documents (may be redirected, e.g. OneDrive),
-    // not USERPROFILE\Documents.
-    let docs = dirs::document_dir()
-        .or_else(|| std::env::var("USERPROFILE")
-            .map(|p| PathBuf::from(p).join("Documents")).ok())
-        .or_else(|| std::env::var("HOME")
-            .map(|h| PathBuf::from(h).join("Documents")).ok())
-        .unwrap_or_else(|| PathBuf::from("."));
-    docs.join("Leveling Reality")
+    if is_macos {
+        return home.map(|h| h.join("Library")
+                .join("Application Support")
+                .join("Leveling Reality"))
+            .unwrap_or_else(|| PathBuf::from("Library")
+                .join("Application Support")
+                .join("Leveling Reality"));
+    }
+    documents.map(|d| d.join("Leveling Reality"))
+        .unwrap_or_else(|| PathBuf::from(".")
+            .join("Leveling Reality"))
 }
+
+pub fn app_dir() -> PathBuf {
+    let is_macos = cfg!(target_os = "macos");
+    // Documents is only resolved off-Mac.
+    let documents = if is_macos {
+        None
+    } else {
+        dirs::document_dir()
+            .or_else(|| std::env::var("USERPROFILE")
+                .map(|p| PathBuf::from(p).join("Documents")).ok())
+            .or_else(|| std::env::var("HOME")
+                .map(|h| PathBuf::from(h).join("Documents")).ok())
+    };
+    let home = std::env::var_os("HOME").map(PathBuf::from)
+        .filter(|h| !h.as_os_str().is_empty())
+        .or_else(dirs::home_dir);
+    app_dir_for(is_macos,
+        std::env::var("LEVELING_REALITY_DIR").ok().as_deref(),
+        home.as_deref(), documents.as_deref())
+}
+
+/// Source label for the chosen app dir (pure).
+pub fn app_dir_source(path: &std::path::Path) -> &'static str {
+    if path.components().any(|c| c.as_os_str() == "Documents") {
+        "documents"
+    } else if path.components().any(|c|
+        c.as_os_str() == "Application Support") {
+        "application_support"
+    } else {
+        "other"
+    }
+}
+
 pub fn log_path() -> PathBuf { app_dir().join("leveling-reality.log") }
 fn pref_path() -> PathBuf { app_dir().join("diagnostics-logging.txt") }
 pub fn export_pref_path() -> PathBuf { app_dir().join("export-folder.txt") }
@@ -47,6 +91,13 @@ pub fn init() {
         let saved = std::fs::read_to_string(pref_path()).ok();
         ENABLED.store(parse_pref(saved.as_deref()), Ordering::Relaxed);
         install_panic_hook();
+        log(&format!(
+            "paths: source={} app_dir={} purpose=log/prefs/fingerprint{}",
+            app_dir_source(&app_dir()),
+            app_dir().display(),
+            if cfg!(target_os = "macos") {
+                " legacy=~/Documents/Leveling Reality purpose=pre-move log/prefs decision=never statted/read/written/scanned"
+            } else { "" }));
     });
 }
 pub fn enabled() -> bool { ENABLED.load(Ordering::Relaxed) }
@@ -1024,4 +1075,20 @@ mod tests {
         assert!(w.observe(2.5, 80.0).unwrap()
             .contains("1 more stall(s)"));
     }
+    #[test]
+    fn macos_app_dir_never_documents() {
+        let home = std::path::Path::new("/home/example");
+        let docs = std::path::Path::new("/home/example/Documents");
+        let mac = app_dir_for(true, None, Some(home), Some(docs));
+        assert_eq!(mac, PathBuf::from(
+            "/home/example/Library/Application Support/Leveling Reality"));
+        assert!(!mac.components().any(|c|
+            c.as_os_str() == "Documents"));
+        assert_eq!(app_dir_source(&mac), "application_support");
+        assert_eq!(app_dir_for(false, None, Some(home), Some(docs)),
+            PathBuf::from("/home/example/Documents/Leveling Reality"));
+        assert!(!app_dir_for(true, None, None, Some(docs))
+            .components().any(|c| c.as_os_str() == "Documents"));
+    }
+
 }
